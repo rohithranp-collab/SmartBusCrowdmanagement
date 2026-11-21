@@ -1,0 +1,804 @@
+"""
+Admin API routes — protected by JWT authentication + admin role.
+Provides CRUD for buses, routes, stops, assignments, gateways, sensors,
+and access to events, alerts, analytics, and audit logs.
+"""
+
+import logging
+import asyncio
+from datetime import datetime, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select, func, delete, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.db.session import get_db
+from app.core.config import settings
+from app.core.security import require_admin, create_access_token, hash_password, verify_password
+from app.models.models import (
+    Bus, Route, Stop, RouteStop, BusRouteAssignment, Gateway, Sensor,
+    OccupancyEvent, OccupancySnapshot, AdminUser, Alert, AuditLog, new_uuid, utcnow,
+)
+from app.schemas.schemas import (
+    BusCreate, BusUpdate, BusResponse,
+    RouteCreate, RouteUpdate, RouteResponse,
+    StopCreate, StopUpdate, StopResponse,
+    RouteStopCreate, RouteStopResponse,
+    BusRouteAssignmentCreate, BusRouteAssignmentResponse,
+    GatewayCreate, GatewayUpdate, GatewayResponse,
+    SensorCreate, SensorUpdate, SensorResponse,
+    OccupancyEventResponse, OccupancySnapshotResponse,
+    AlertResponse, AlertAcknowledge,
+    AdminUserCreate, AdminSignupRequest, AdminLoginRequest, AdminLoginResponse, AdminUserResponse,
+    AuditLogResponse,
+    PaginatedResponse,
+)
+from app.services.occupancy_service import reset_bus_occupancy
+from app.services.audit_service import log_action
+
+logger = logging.getLogger("smart_bus.admin")
+
+router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
+
+
+# ═══════════════════════════════════════════════════════════════
+# AUTH
+# ═══════════════════════════════════════════════════════════════
+
+auth_router = APIRouter(prefix="/api/v1/auth", tags=["Auth"])
+_signup_lock = asyncio.Lock()
+_postgres_signup_lock_key = 782341901
+
+
+@auth_router.get("/setup-status")
+async def admin_setup_status(db: AsyncSession = Depends(get_db)):
+    """Tell the UI whether the first administrator still needs to be created."""
+    count = await db.execute(select(func.count(AdminUser.id)))
+    allowed_environment = settings.APP_ENV.lower() in ("development", "test")
+    return {"signup_available": count.scalar_one() == 0 and allowed_environment}
+
+
+@auth_router.post("/signup", response_model=AdminLoginResponse, status_code=201)
+async def signup_first_admin(
+    data: AdminSignupRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Create the first admin only; later accounts require an existing admin."""
+    if settings.APP_ENV.lower() not in ("development", "test"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Initial administrator signup is disabled outside development. Use trusted server-side provisioning.",
+        )
+    async with _signup_lock:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _postgres_signup_lock_key})
+
+        count = await db.execute(select(func.count(AdminUser.id)))
+        if count.scalar_one() > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Initial administrator setup is already complete. Ask an administrator to create your account.",
+            )
+
+        user = AdminUser(
+            id=new_uuid(),
+            email=data.email,
+            hashed_password=hash_password(data.password),
+            display_name=data.display_name.strip(),
+            role="admin",
+            is_enabled=True,
+        )
+        if not user.display_name:
+            raise HTTPException(status_code=422, detail="Display name cannot be empty")
+        db.add(user)
+        await log_action(db, actor=user.email, action="INITIAL_ADMIN_SIGNUP",
+                         entity_type="admin_user", entity_id=user.id)
+        await db.commit()
+        await db.refresh(user)
+
+    token = create_access_token({"sub": user.id, "email": user.email, "role": user.role})
+    return AdminLoginResponse(
+        access_token=token,
+        user=AdminUserResponse.model_validate(user),
+    )
+
+
+@auth_router.post("/login", response_model=AdminLoginResponse)
+async def admin_login(creds: AdminLoginRequest, db: AsyncSession = Depends(get_db)):
+    """Authenticate an admin user and return a JWT token."""
+    result = await db.execute(
+        select(AdminUser).where(AdminUser.email == creds.email)
+    )
+    user = result.scalar_one_or_none()
+
+    if not user or not verify_password(creds.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
+    if not user.is_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is disabled",
+        )
+
+    token = create_access_token({"sub": user.id, "email": user.email, "role": user.role})
+
+    await log_action(db, actor=user.email, action="LOGIN", entity_type="admin_user", entity_id=user.id)
+    await db.commit()
+
+    return AdminLoginResponse(
+        access_token=token,
+        user=AdminUserResponse.model_validate(user),
+    )
+
+
+@auth_router.get("/me", response_model=AdminUserResponse)
+async def get_current_admin(
+    current_user: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get the currently authenticated admin user."""
+    user = await db.get(AdminUser, current_user["sub"])
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return AdminUserResponse.model_validate(user)
+
+
+@auth_router.post("/register", response_model=AdminUserResponse, status_code=201)
+async def register_admin(
+    data: AdminUserCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_admin),
+):
+    """Register a new admin (requires existing admin auth)."""
+    existing = await db.execute(select(AdminUser).where(AdminUser.email == data.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    user = AdminUser(
+        id=new_uuid(),
+        email=data.email,
+        hashed_password=hash_password(data.password),
+        display_name=data.display_name,
+        role=data.role,
+    )
+    db.add(user)
+    await log_action(db, actor=current_user["email"], action="CREATE_ADMIN",
+                     entity_type="admin_user", entity_id=user.id, details=f"Created {data.email}")
+    await db.commit()
+    await db.refresh(user)
+    return AdminUserResponse.model_validate(user)
+
+
+# ═══════════════════════════════════════════════════════════════
+# BUS CRUD
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/buses", response_model=PaginatedResponse)
+async def admin_list_buses(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: Optional[str] = None,
+    is_active: Optional[bool] = None,
+    db: AsyncSession = Depends(get_db),
+    _user: dict = Depends(require_admin),
+):
+    """List all buses (admin view includes inactive)."""
+    query = select(Bus)
+    count_query = select(func.count(Bus.id))
+
+    if is_active is not None:
+        query = query.where(Bus.is_active == is_active)
+        count_query = count_query.where(Bus.is_active == is_active)
+    if search:
+        sf = f"%{search}%"
+        query = query.where(
+            (Bus.registration_number.ilike(sf)) | (Bus.display_name.ilike(sf))
+        )
+        count_query = count_query.where(
+            (Bus.registration_number.ilike(sf)) | (Bus.display_name.ilike(sf))
+        )
+
+    total = (await db.execute(count_query)).scalar()
+    offset = (page - 1) * page_size
+    buses = (await db.execute(
+        query.offset(offset).limit(page_size).order_by(Bus.registration_number)
+    )).scalars().all()
+
+    return PaginatedResponse(
+        items=[BusResponse.model_validate(b) for b in buses],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.get("/buses/{bus_id}", response_model=BusResponse)
+async def admin_get_bus(
+    bus_id: str, db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin)
+):
+    bus = await db.get(Bus, bus_id)
+    if not bus:
+        raise HTTPException(404, "Bus not found")
+    return BusResponse.model_validate(bus)
+
+
+@router.post("/buses", response_model=BusResponse, status_code=201)
+async def admin_create_bus(
+    data: BusCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)
+):
+    bus = Bus(id=new_uuid(), **data.model_dump())
+    db.add(bus)
+    await log_action(db, actor=user["email"], action="CREATE_BUS",
+                     entity_type="bus", entity_id=bus.id,
+                     details=f"Created bus {data.registration_number}")
+    await db.commit()
+    await db.refresh(bus)
+    return BusResponse.model_validate(bus)
+
+
+@router.put("/buses/{bus_id}", response_model=BusResponse)
+async def admin_update_bus(
+    bus_id: str, data: BusUpdate,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    bus = await db.get(Bus, bus_id)
+    if not bus:
+        raise HTTPException(404, "Bus not found")
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(bus, field, value)
+    bus.updated_at = utcnow()
+    await log_action(db, actor=user["email"], action="UPDATE_BUS",
+                     entity_type="bus", entity_id=bus_id)
+    await db.commit()
+    await db.refresh(bus)
+    return BusResponse.model_validate(bus)
+
+
+@router.delete("/buses/{bus_id}", status_code=204)
+async def admin_delete_bus(
+    bus_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)
+):
+    bus = await db.get(Bus, bus_id)
+    if not bus:
+        raise HTTPException(404, "Bus not found")
+    await db.delete(bus)
+    await log_action(db, actor=user["email"], action="DELETE_BUS",
+                     entity_type="bus", entity_id=bus_id)
+    await db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════
+# ROUTE CRUD
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/routes", response_model=PaginatedResponse)
+async def admin_list_routes(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    total = (await db.execute(select(func.count(Route.id)))).scalar()
+    offset = (page - 1) * page_size
+    routes = (await db.execute(
+        select(Route).offset(offset).limit(page_size).order_by(Route.route_number)
+    )).scalars().all()
+    return PaginatedResponse(
+        items=[RouteResponse.model_validate(r) for r in routes],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.post("/routes", response_model=RouteResponse, status_code=201)
+async def admin_create_route(
+    data: RouteCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    route = Route(id=new_uuid(), **data.model_dump())
+    db.add(route)
+    await log_action(db, actor=user["email"], action="CREATE_ROUTE",
+                     entity_type="route", entity_id=route.id)
+    await db.commit()
+    await db.refresh(route)
+    return RouteResponse.model_validate(route)
+
+
+@router.put("/routes/{route_id}", response_model=RouteResponse)
+async def admin_update_route(
+    route_id: str, data: RouteUpdate,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    route = await db.get(Route, route_id)
+    if not route:
+        raise HTTPException(404, "Route not found")
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(route, field, value)
+    route.updated_at = utcnow()
+    await log_action(db, actor=user["email"], action="UPDATE_ROUTE",
+                     entity_type="route", entity_id=route_id)
+    await db.commit()
+    await db.refresh(route)
+    return RouteResponse.model_validate(route)
+
+
+@router.delete("/routes/{route_id}", status_code=204)
+async def admin_delete_route(
+    route_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    route = await db.get(Route, route_id)
+    if not route:
+        raise HTTPException(404, "Route not found")
+    await db.delete(route)
+    await log_action(db, actor=user["email"], action="DELETE_ROUTE",
+                     entity_type="route", entity_id=route_id)
+    await db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════
+# STOP CRUD
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/stops", response_model=PaginatedResponse)
+async def admin_list_stops(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    total = (await db.execute(select(func.count(Stop.id)))).scalar()
+    offset = (page - 1) * page_size
+    stops = (await db.execute(
+        select(Stop).offset(offset).limit(page_size).order_by(Stop.name)
+    )).scalars().all()
+    return PaginatedResponse(
+        items=[StopResponse.model_validate(s) for s in stops],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.post("/stops", response_model=StopResponse, status_code=201)
+async def admin_create_stop(
+    data: StopCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    stop = Stop(id=new_uuid(), **data.model_dump())
+    db.add(stop)
+    await log_action(db, actor=user["email"], action="CREATE_STOP",
+                     entity_type="stop", entity_id=stop.id)
+    await db.commit()
+    await db.refresh(stop)
+    return StopResponse.model_validate(stop)
+
+
+@router.put("/stops/{stop_id}", response_model=StopResponse)
+async def admin_update_stop(
+    stop_id: str, data: StopUpdate,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    stop = await db.get(Stop, stop_id)
+    if not stop:
+        raise HTTPException(404, "Stop not found")
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(stop, field, value)
+    stop.updated_at = utcnow()
+    await log_action(db, actor=user["email"], action="UPDATE_STOP",
+                     entity_type="stop", entity_id=stop_id)
+    await db.commit()
+    await db.refresh(stop)
+    return StopResponse.model_validate(stop)
+
+
+@router.delete("/stops/{stop_id}", status_code=204)
+async def admin_delete_stop(
+    stop_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    stop = await db.get(Stop, stop_id)
+    if not stop:
+        raise HTTPException(404, "Stop not found")
+    await db.delete(stop)
+    await log_action(db, actor=user["email"], action="DELETE_STOP",
+                     entity_type="stop", entity_id=stop_id)
+    await db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════
+# ROUTE-STOP MANAGEMENT
+# ═══════════════════════════════════════════════════════════════
+
+@router.post("/route-stops", response_model=RouteStopResponse, status_code=201)
+async def admin_add_route_stop(
+    data: RouteStopCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    rs = RouteStop(id=new_uuid(), **data.model_dump())
+    db.add(rs)
+    await log_action(db, actor=user["email"], action="ADD_ROUTE_STOP",
+                     entity_type="route_stop", entity_id=rs.id)
+    await db.commit()
+    await db.refresh(rs)
+    return RouteStopResponse.model_validate(rs)
+
+
+@router.delete("/route-stops/{id}", status_code=204)
+async def admin_remove_route_stop(
+    id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    rs = await db.get(RouteStop, id)
+    if not rs:
+        raise HTTPException(404, "RouteStop not found")
+    await db.delete(rs)
+    await log_action(db, actor=user["email"], action="REMOVE_ROUTE_STOP",
+                     entity_type="route_stop", entity_id=id)
+    await db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════
+# BUS-ROUTE ASSIGNMENTS
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/assignments", response_model=PaginatedResponse)
+async def admin_list_assignments(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    is_active: Optional[bool] = None,
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    query = select(BusRouteAssignment)
+    count_query = select(func.count(BusRouteAssignment.id))
+    if is_active is not None:
+        query = query.where(BusRouteAssignment.is_active == is_active)
+        count_query = count_query.where(BusRouteAssignment.is_active == is_active)
+    total = (await db.execute(count_query)).scalar()
+    offset = (page - 1) * page_size
+    items = (await db.execute(query.offset(offset).limit(page_size))).scalars().all()
+    return PaginatedResponse(
+        items=[BusRouteAssignmentResponse.model_validate(a) for a in items],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.post("/assignments", response_model=BusRouteAssignmentResponse, status_code=201)
+async def admin_create_assignment(
+    data: BusRouteAssignmentCreate,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    # Deactivate existing active assignments for this bus
+    existing = await db.execute(
+        select(BusRouteAssignment).where(
+            BusRouteAssignment.bus_id == data.bus_id,
+            BusRouteAssignment.is_active == True,
+        )
+    )
+    for old in existing.scalars().all():
+        old.is_active = False
+        old.unassigned_at = utcnow()
+
+    assignment = BusRouteAssignment(id=new_uuid(), **data.model_dump())
+    db.add(assignment)
+    await log_action(db, actor=user["email"], action="CREATE_ASSIGNMENT",
+                     entity_type="assignment", entity_id=assignment.id)
+    await db.commit()
+    await db.refresh(assignment)
+    return BusRouteAssignmentResponse.model_validate(assignment)
+
+
+# ═══════════════════════════════════════════════════════════════
+# GATEWAY CRUD
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/gateways", response_model=PaginatedResponse)
+async def admin_list_gateways(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    total = (await db.execute(select(func.count(Gateway.id)))).scalar()
+    offset = (page - 1) * page_size
+    items = (await db.execute(
+        select(Gateway).offset(offset).limit(page_size).order_by(Gateway.gateway_identifier)
+    )).scalars().all()
+    return PaginatedResponse(
+        items=[GatewayResponse.model_validate(g) for g in items],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.post("/gateways", response_model=GatewayResponse, status_code=201)
+async def admin_create_gateway(
+    data: GatewayCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    gw = Gateway(id=new_uuid(), **data.model_dump())
+    db.add(gw)
+    await log_action(db, actor=user["email"], action="CREATE_GATEWAY",
+                     entity_type="gateway", entity_id=gw.id)
+    await db.commit()
+    await db.refresh(gw)
+    return GatewayResponse.model_validate(gw)
+
+
+@router.put("/gateways/{gw_id}", response_model=GatewayResponse)
+async def admin_update_gateway(
+    gw_id: str, data: GatewayUpdate,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    gw = await db.get(Gateway, gw_id)
+    if not gw:
+        raise HTTPException(404, "Gateway not found")
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(gw, field, value)
+    gw.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(gw)
+    return GatewayResponse.model_validate(gw)
+
+
+@router.delete("/gateways/{gw_id}", status_code=204)
+async def admin_delete_gateway(
+    gw_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    gw = await db.get(Gateway, gw_id)
+    if not gw:
+        raise HTTPException(404, "Gateway not found")
+    await db.delete(gw)
+    await db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════
+# SENSOR CRUD
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/sensors", response_model=PaginatedResponse)
+async def admin_list_sensors(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    total = (await db.execute(select(func.count(Sensor.id)))).scalar()
+    offset = (page - 1) * page_size
+    items = (await db.execute(
+        select(Sensor).offset(offset).limit(page_size).order_by(Sensor.sensor_identifier)
+    )).scalars().all()
+    return PaginatedResponse(
+        items=[SensorResponse.model_validate(s) for s in items],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.post("/sensors", response_model=SensorResponse, status_code=201)
+async def admin_create_sensor(
+    data: SensorCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    sensor = Sensor(id=new_uuid(), **data.model_dump())
+    db.add(sensor)
+    await log_action(db, actor=user["email"], action="CREATE_SENSOR",
+                     entity_type="sensor", entity_id=sensor.id)
+    await db.commit()
+    await db.refresh(sensor)
+    return SensorResponse.model_validate(sensor)
+
+
+@router.put("/sensors/{sensor_id}", response_model=SensorResponse)
+async def admin_update_sensor(
+    sensor_id: str, data: SensorUpdate,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    sensor = await db.get(Sensor, sensor_id)
+    if not sensor:
+        raise HTTPException(404, "Sensor not found")
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(sensor, field, value)
+    sensor.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(sensor)
+    return SensorResponse.model_validate(sensor)
+
+
+@router.delete("/sensors/{sensor_id}", status_code=204)
+async def admin_delete_sensor(
+    sensor_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    sensor = await db.get(Sensor, sensor_id)
+    if not sensor:
+        raise HTTPException(404, "Sensor not found")
+    await db.delete(sensor)
+    await db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════
+# OCCUPANCY (admin views)
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/occupancy/events", response_model=PaginatedResponse)
+async def admin_list_events(
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
+    bus_id: Optional[str] = None,
+    event_type: Optional[str] = None,
+    processing_status: Optional[str] = None,
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    """List occupancy events with filters."""
+    query = select(OccupancyEvent)
+    count_query = select(func.count(OccupancyEvent.id))
+
+    if bus_id:
+        query = query.where(OccupancyEvent.bus_id == bus_id)
+        count_query = count_query.where(OccupancyEvent.bus_id == bus_id)
+    if event_type:
+        query = query.where(OccupancyEvent.event_type == event_type)
+        count_query = count_query.where(OccupancyEvent.event_type == event_type)
+    if processing_status:
+        query = query.where(OccupancyEvent.processing_status == processing_status)
+        count_query = count_query.where(OccupancyEvent.processing_status == processing_status)
+
+    total = (await db.execute(count_query)).scalar()
+    offset = (page - 1) * page_size
+    items = (await db.execute(
+        query.offset(offset).limit(page_size).order_by(OccupancyEvent.server_timestamp.desc())
+    )).scalars().all()
+
+    return PaginatedResponse(
+        items=[OccupancyEventResponse.model_validate(e) for e in items],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.get("/occupancy/snapshots", response_model=list[OccupancySnapshotResponse])
+async def admin_list_snapshots(
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    """List all occupancy snapshots."""
+    result = await db.execute(select(OccupancySnapshot))
+    return [OccupancySnapshotResponse.model_validate(s) for s in result.scalars().all()]
+
+
+@router.post("/occupancy/reset/{bus_id}", response_model=OccupancySnapshotResponse)
+async def admin_reset_occupancy(
+    bus_id: str,
+    reason: str = Query("Manual admin reset"),
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(require_admin),
+):
+    """Reset bus occupancy to zero (reconciliation)."""
+    try:
+        snapshot = await reset_bus_occupancy(db, bus_id, actor=user["email"], reason=reason)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return OccupancySnapshotResponse.model_validate(snapshot)
+
+
+# ═══════════════════════════════════════════════════════════════
+# ALERTS
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/alerts", response_model=PaginatedResponse)
+async def admin_list_alerts(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    is_acknowledged: Optional[bool] = None,
+    severity: Optional[str] = None,
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    query = select(Alert)
+    count_query = select(func.count(Alert.id))
+    if is_acknowledged is not None:
+        query = query.where(Alert.is_acknowledged == is_acknowledged)
+        count_query = count_query.where(Alert.is_acknowledged == is_acknowledged)
+    if severity:
+        query = query.where(Alert.severity == severity)
+        count_query = count_query.where(Alert.severity == severity)
+
+    total = (await db.execute(count_query)).scalar()
+    offset = (page - 1) * page_size
+    items = (await db.execute(
+        query.offset(offset).limit(page_size).order_by(Alert.created_at.desc())
+    )).scalars().all()
+
+    return PaginatedResponse(
+        items=[AlertResponse.model_validate(a) for a in items],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
+
+
+@router.post("/alerts/{alert_id}/acknowledge", response_model=AlertResponse)
+async def admin_acknowledge_alert(
+    alert_id: str, data: AlertAcknowledge,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
+):
+    alert = await db.get(Alert, alert_id)
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+    alert.is_acknowledged = True
+    alert.acknowledged_by = user["email"]
+    alert.acknowledged_at = utcnow()
+    await log_action(db, actor=user["email"], action="ACKNOWLEDGE_ALERT",
+                     entity_type="alert", entity_id=alert_id)
+    await db.commit()
+    await db.refresh(alert)
+    return AlertResponse.model_validate(alert)
+
+
+# ═══════════════════════════════════════════════════════════════
+# ANALYTICS
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/analytics/overview")
+async def admin_analytics_overview(
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    """Dashboard analytics overview."""
+    total_buses = (await db.execute(select(func.count(Bus.id)))).scalar()
+    active_buses = (await db.execute(
+        select(func.count(Bus.id)).where(Bus.is_active == True)
+    )).scalar()
+    total_routes = (await db.execute(select(func.count(Route.id)))).scalar()
+    total_stops = (await db.execute(select(func.count(Stop.id)))).scalar()
+    total_events = (await db.execute(select(func.count(OccupancyEvent.id)))).scalar()
+    total_gateways = (await db.execute(select(func.count(Gateway.id)))).scalar()
+    total_sensors = (await db.execute(select(func.count(Sensor.id)))).scalar()
+    unack_alerts = (await db.execute(
+        select(func.count(Alert.id)).where(Alert.is_acknowledged == False)
+    )).scalar()
+
+    # Crowd distribution
+    snapshots = (await db.execute(select(OccupancySnapshot))).scalars().all()
+    crowd_dist = {"LOW": 0, "MODERATE": 0, "HIGH": 0, "VERY_HIGH": 0, "OVER_CAPACITY": 0, "UNKNOWN": 0}
+    for s in snapshots:
+        level = s.crowd_level if s.crowd_level in crowd_dist else "UNKNOWN"
+        crowd_dist[level] += 1
+
+    return {
+        "total_buses": total_buses,
+        "active_buses": active_buses,
+        "total_routes": total_routes,
+        "total_stops": total_stops,
+        "total_events": total_events,
+        "total_gateways": total_gateways,
+        "total_sensors": total_sensors,
+        "unacknowledged_alerts": unack_alerts,
+        "crowd_distribution": crowd_dist,
+    }
+
+
+@router.get("/analytics/events")
+async def admin_analytics_events(
+    bus_id: Optional[str] = None,
+    hours: int = Query(24, ge=1, le=168),
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    """Event volume analytics."""
+    from datetime import timedelta
+    cutoff = utcnow() - timedelta(hours=hours)
+
+    query = select(
+        func.strftime("%Y-%m-%d %H:00", OccupancyEvent.server_timestamp).label("hour"),
+        OccupancyEvent.event_type,
+        func.count(OccupancyEvent.id).label("count"),
+    ).where(OccupancyEvent.server_timestamp >= cutoff)
+
+    if bus_id:
+        query = query.where(OccupancyEvent.bus_id == bus_id)
+
+    query = query.group_by("hour", OccupancyEvent.event_type).order_by("hour")
+    result = await db.execute(query)
+
+    return [{"hour": r.hour, "event_type": r.event_type, "count": r.count} for r in result.all()]
+
+
+# ═══════════════════════════════════════════════════════════════
+# AUDIT LOGS
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/audit-logs", response_model=PaginatedResponse)
+async def admin_list_audit_logs(
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
+):
+    total = (await db.execute(select(func.count(AuditLog.id)))).scalar()
+    offset = (page - 1) * page_size
+    items = (await db.execute(
+        select(AuditLog).offset(offset).limit(page_size).order_by(AuditLog.timestamp.desc())
+    )).scalars().all()
+    return PaginatedResponse(
+        items=[AuditLogResponse.model_validate(a) for a in items],
+        total=total, page=page, page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
+    )
