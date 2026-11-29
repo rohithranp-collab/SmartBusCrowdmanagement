@@ -8,7 +8,7 @@ This checklist tracks the project requirements from `Smart_Bus_Crowd_Management_
 - [x] Preserve existing application files and identify implementation gaps.
 - [x] Confirm the stack is FastAPI/Python and React/Vite JavaScript/JSX.
 - [x] Record findings and phase checklist here.
-- [x] Check Git state; this folder has no `.git` metadata, so prior changes cannot be distinguished.
+- [x] Check Git state; Git metadata exists, but the worktree already contained uncommitted edits, so authorship of those prior edits cannot be inferred.
 
 ## Phase 1 — Foundations
 
@@ -61,3 +61,22 @@ This checklist tracks the project requirements from `Smart_Bus_Crowd_Management_
 - [x] Update setup, database, testing, and decisions documentation to match implementation.
 - [x] Add an interactive first-admin bootstrap command that does not seed demo records.
 - [x] Report completed, incomplete, and unverified features.
+
+## Phase 9 — Genuine external data readiness
+
+- [x] Keep the public Routes tab in its “This feature will be available soon” state until a feed is supplied, then enable it only after import with clear community-source and schedule-accuracy notices.
+- [x] Audit local databases read-only: the root-level `smart_bus.db` is empty; the configured external database was not inspected or modified. The backend SQLite database was later populated only with the imported GTFS feed.
+- [x] Confirm the normal seed command creates no operational records; exact-ID cleanup remains read-only unless explicitly run with `--apply`.
+- [x] Review BMTC dataset sources and document their provenance, limitations, and unresolved access/freshness questions in `docs/data-handoff.md`.
+- [x] Inspect the supplied Mobility Database GTFS ZIP without extracting or importing it; record file hash, row counts, reference checks, and the upstream community-source timetable caveat.
+- [x] Add and run a read-only GTFS structural validator against the supplied ZIP; it passed file/reference/coordinate checks.
+- [x] Document the files, formats, fields, and external access needed for later genuine data integration.
+- [x] Implement a validated, append-only GTFS importer that preserves feed provenance and route variants.
+- [x] Add separate GTFS tables for repeated public route numbers, directions, trip stop sequences, geometry, timetables, and source/version provenance; existing route/bus/sensor assignments are unaffected.
+- [x] Import and structurally validate the supplied feed in the local SQLite database; public route browsing is enabled with provenance and accuracy caveats.
+- [x] Add public route, representative pattern/stop, and shape-coordinate APIs; show feed route geometry as a schematic without a street basemap.
+- [ ] Complete configured PostgreSQL/Supabase GTFS deployment. A remote import stopped on a disk-space error; the current backend connection cannot see the GTFS tables, so migration state and target must be reconciled before retrying.
+- [ ] Integrate an authorized real-time location source if live tracking or real-time arrivals are required.
+- [ ] Assess historical occupancy coverage before enabling any prediction feature.
+- [x] Add Live Map and Predictions tabs with the requested unavailable message and explicit data requirements; no sample positions or prediction records are generated.
+- [x] Prepare a final-stage upload and connection guide linking real-data review, bus registration, Arduino setup, and live-feature prerequisites.

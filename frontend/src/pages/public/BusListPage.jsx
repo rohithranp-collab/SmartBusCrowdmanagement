@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { publicApi } from '../../services/api.js';
-import { useApi } from '../../hooks/useApi.js';
+import { useApi, useAutoRefresh } from '../../hooks/useApi.js';
 import OccupancyDisplay from '../../components/common/OccupancyDisplay.jsx';
 import { LoadingSpinner, EmptyState, ErrorState } from '../../components/common/StatusStates.jsx';
 import { Search } from 'lucide-react';
@@ -15,7 +15,7 @@ function BusListPage() {
     [page, search]
   );
 
-  const { data: occupancy } = useApi(() => publicApi.getOccupancy());
+  const { data: occupancy, error: occupancyError, refetch: refetchOccupancy } = useAutoRefresh(() => publicApi.getOccupancy(), 15000);
 
   // Build occupancy lookup
   const occMap = {};
@@ -59,6 +59,7 @@ function BusListPage() {
 
       {busLoading && <LoadingSpinner />}
       {busError && <ErrorState message={busError} onRetry={refetchBuses} />}
+      {occupancyError && <ErrorState message={`Passenger count data unavailable: ${occupancyError}`} onRetry={refetchOccupancy} />}
 
       {!busLoading && !busError && busData && (
         <>
@@ -78,7 +79,7 @@ function BusListPage() {
                       </p>
                       <OccupancyDisplay occupancy={occMap[bus.id]} compact />
                       <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: 'var(--space-sm)' }}>
-                        Capacity: {bus.capacity} • {bus.vehicle_type || 'Standard'}
+                        Capacity: {bus.capacity}{bus.vehicle_type ? ` • ${bus.vehicle_type}` : ''}
                       </div>
                     </div>
                   </Link>

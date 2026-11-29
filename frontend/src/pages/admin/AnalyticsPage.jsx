@@ -9,7 +9,7 @@ const CROWD_COLORS = { LOW: '#38a169', MODERATE: '#d69e2e', HIGH: '#dd6b20', VER
 
 function AnalyticsPage() {
   const { data: overview, loading, error, refetch } = useApi(() => adminApi.getOverview());
-  const { data: eventData } = useApi(() => adminApi.getEventAnalytics({ hours: 24 }));
+  const { data: eventData, error: eventError, refetch: refetchEvents } = useApi(() => adminApi.getEventAnalytics({ hours: 24 }));
 
   if (loading) return <LoadingSpinner message="Loading analytics..." />;
   if (error) return <ErrorState message={error} onRetry={refetch} />;
@@ -36,8 +36,7 @@ function AnalyticsPage() {
         Analytics & Reports
       </h2>
       <div className="alert alert-info" style={{ marginBottom: 'var(--space-lg)' }}>
-        Analytics are derived from recorded events. All data shown may include demo/simulation records.
-        These are prototype metrics — not official transport statistics.
+        Analytics are calculated from persisted bus, occupancy, and event records. Empty charts mean no matching real records have been received.
       </div>
 
       <div className="grid-2" style={{ marginBottom: 'var(--space-xl)' }}>
@@ -87,7 +86,7 @@ function AnalyticsPage() {
       {/* Event Volume Chart */}
       <div className="card">
         <h3 className="card-title">Event Volume (Last 24 Hours)</h3>
-        {eventChartData.length === 0 ? (
+        {eventError ? <ErrorState message={eventError} onRetry={refetchEvents} /> : eventChartData.length === 0 ? (
           <p style={{ textAlign: 'center', color: 'var(--color-text-muted)', padding: 'var(--space-xl)' }}>No events in this period</p>
         ) : (
           <ResponsiveContainer width="100%" height={300}>

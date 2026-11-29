@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     OCCUPANCY_FRESHNESS_LIVE_SECONDS: int = 30
     OCCUPANCY_FRESHNESS_DELAYED_SECONDS: int = 60
     OCCUPANCY_FRESHNESS_STALE_SECONDS: int = 180
+    GATEWAY_HEARTBEAT_TIMEOUT_SECONDS: int = 60
 
     @property
     def cors_origins_list(self) -> List[str]:

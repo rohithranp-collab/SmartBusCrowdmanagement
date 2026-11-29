@@ -9,11 +9,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.models import Bus, OccupancyEvent, OccupancySnapshot, Alert, new_uuid, utcnow
-from app.schemas.schemas import OccupancyEventCreate
+from app.models.models import Bus, Gateway, Sensor, OccupancyEvent, OccupancySnapshot, OccupancyReading, Alert, new_uuid, utcnow
+from app.schemas.schemas import OccupancyEventCreate, OccupancyReadingCreate
 from app.core.config import settings
 
 logger = logging.getLogger("smart_bus.occupancy")
@@ -51,6 +51,68 @@ def classify_crowd(occupancy: int, capacity: int) -> str:
     if percentage <= 100:
         return "VERY_HIGH"
     return "OVER_CAPACITY"
+
+
+async def record_absolute_occupancy(db: AsyncSession, reading: OccupancyReadingCreate):
+    """Persist one absolute onboard count and refresh the per-bus snapshot.
+
+    Identical consecutive readings refresh freshness but do not grow history.
+    """
+    gateway, bus = await get_connected_gateway(db, reading.gateway_identifier)
+
+    snapshot = await _get_or_create_snapshot(db, bus)
+    if snapshot.current_occupancy != reading.passenger_count or snapshot.last_event_at is None or snapshot.is_simulated:
+        db.add(OccupancyReading(
+            bus_id=bus.id,
+            gateway_id=gateway.id,
+            passenger_count=reading.passenger_count,
+            source=f"gateway:{gateway.gateway_identifier}",
+        ))
+    now = utcnow()
+    gateway.last_seen_at = now
+    gateway.status = "connected"
+    gateway.last_error = None
+    gateway.last_count = reading.passenger_count
+    gateway.last_count_at = now
+    snapshot.current_occupancy = reading.passenger_count
+    snapshot.capacity = bus.capacity
+    snapshot.occupancy_percentage = round(reading.passenger_count / bus.capacity * 100, 1)
+    snapshot.crowd_level = classify_crowd(reading.passenger_count, bus.capacity)
+    snapshot.last_event_at = now
+    snapshot.data_quality = calculate_freshness(now)
+    snapshot.is_simulated = False
+    snapshot.updated_at = now
+    await db.commit()
+    await db.refresh(snapshot)
+    return snapshot
+
+
+async def get_connected_gateway(db: AsyncSession, gateway_identifier: str):
+    """Resolve a configured gateway and its bus; never trust a device-supplied bus ID."""
+    result = await db.execute(
+        select(Gateway).where(Gateway.gateway_identifier == gateway_identifier)
+    )
+    gateway = result.scalar_one_or_none()
+    if not gateway:
+        raise ValueError("Unknown sensor gateway")
+    if not gateway.bus_id:
+        raise PermissionError("Sensor gateway is not assigned to a bus")
+    sensor_result = await db.execute(select(Sensor.id).where(Sensor.gateway_id == gateway.id).limit(1))
+    if sensor_result.scalar_one_or_none() is None:
+        raise PermissionError("No sensor is configured for this gateway")
+    if gateway.status != "connected" or not gateway.last_seen_at:
+        raise PermissionError("Sensor gateway is not connected")
+    last_seen = gateway.last_seen_at
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+    if (utcnow() - last_seen).total_seconds() > settings.GATEWAY_HEARTBEAT_TIMEOUT_SECONDS:
+        gateway.status = "offline"
+        await db.commit()
+        raise PermissionError("Sensor gateway connection has expired")
+    bus = await db.get(Bus, gateway.bus_id)
+    if not bus or not bus.is_active:
+        raise ValueError("Associated bus not found or inactive")
+    return gateway, bus
 
     return "UNKNOWN"
 
@@ -99,6 +161,22 @@ async def process_occupancy_event(
     Returns the event and updated snapshot.
     Raises ValueError for validation failures.
     """
+    if not event_data.is_simulated:
+        if not event_data.gateway_id:
+            raise ValueError("gateway_id is required for real sensor events")
+        gateway, associated_bus = await get_connected_gateway(db, event_data.gateway_id)
+        if associated_bus.id != event_data.bus_id:
+            raise PermissionError("Sensor gateway is not assigned to the requested bus")
+        if not event_data.sensor_id:
+            raise ValueError("sensor_id is required for real sensor events")
+        sensor = (await db.execute(select(Sensor).where(
+            Sensor.gateway_id == gateway.id,
+            or_(Sensor.id == event_data.sensor_id, Sensor.sensor_identifier == event_data.sensor_id),
+        ))).scalar_one_or_none()
+        if not sensor:
+            raise PermissionError("Sensor is not assigned to this gateway")
+        gateway.last_seen_at = utcnow()
+
     # 1. Validate bus
     # PostgreSQL serializes updates for a bus. SQLite ignores FOR UPDATE, but
     # remains useful for local development and single-process tests.

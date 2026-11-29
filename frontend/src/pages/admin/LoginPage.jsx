@@ -73,7 +73,7 @@ function LoginPage() {
                 onChange={(e) => setEmail(e.target.value)}
                 required
                 autoComplete="email"
-                placeholder="admin@smartbus.demo"
+                placeholder="name@organization.com"
               />
             </div>
             <div className="form-group">

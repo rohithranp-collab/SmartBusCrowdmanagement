@@ -28,6 +28,7 @@ from app.schemas.schemas import (
     RouteStopCreate, RouteStopResponse,
     BusRouteAssignmentCreate, BusRouteAssignmentResponse,
     GatewayCreate, GatewayUpdate, GatewayResponse,
+    BusSensorConnectionCreate,
     SensorCreate, SensorUpdate, SensorResponse,
     OccupancyEventResponse, OccupancySnapshotResponse,
     AlertResponse, AlertAcknowledge,
@@ -225,10 +226,78 @@ async def admin_get_bus(
     return BusResponse.model_validate(bus)
 
 
+@router.post("/buses/{bus_id}/connect-sensor", status_code=200)
+async def admin_connect_sensor_to_bus(
+    bus_id: str,
+    data: BusSensorConnectionCreate,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(require_admin),
+):
+    """Persist a bridge/sensor mapping. A saved mapping starts offline."""
+    bus = await db.get(Bus, bus_id)
+    if not bus or not bus.is_active:
+        raise HTTPException(404, "Active bus not found")
+
+    gateway_result = await db.execute(
+        select(Gateway).where(Gateway.gateway_identifier == data.gateway_identifier)
+    )
+    gateway = gateway_result.scalar_one_or_none()
+    if gateway and gateway.bus_id not in (None, bus_id):
+        raise HTTPException(409, "This gateway is assigned to another bus. Reassign it from Sensor Management first.")
+    if not gateway:
+        gateway = Gateway(
+            id=new_uuid(), gateway_identifier=data.gateway_identifier, bus_id=bus_id,
+            status="offline", serial_port=data.serial_port, baud_rate=data.baud_rate,
+        )
+        db.add(gateway)
+    else:
+        gateway.bus_id = bus_id
+        gateway.status = "offline"
+        gateway.last_seen_at = None
+        gateway.last_error = None
+        gateway.last_count = None
+        gateway.last_count_at = None
+        gateway.serial_port = data.serial_port
+        gateway.baud_rate = data.baud_rate
+
+    sensor_result = await db.execute(
+        select(Sensor).where(Sensor.sensor_identifier == data.sensor_identifier)
+    )
+    sensor = sensor_result.scalar_one_or_none()
+    if sensor and sensor.gateway_id != gateway.id:
+        raise HTTPException(409, "This sensor identifier is already assigned to another gateway")
+    if not sensor:
+        sensor = Sensor(
+            id=new_uuid(), sensor_identifier=data.sensor_identifier, gateway_id=gateway.id,
+            sensor_type=data.sensor_type, position=data.position, status="offline",
+            config_metadata='{"transport":"usb-serial"}',
+        )
+        db.add(sensor)
+    else:
+        sensor.sensor_type = data.sensor_type
+        sensor.position = data.position
+        sensor.status = "offline"
+        sensor.updated_at = utcnow()
+
+    await log_action(db, actor=user["email"], action="CONNECT_SENSOR_CONFIG",
+                     entity_type="gateway", entity_id=gateway.id,
+                     details=f"Configured {data.gateway_identifier} for bus {bus_id}")
+    await db.commit()
+    await db.refresh(gateway)
+    await db.refresh(sensor)
+    return {
+        "gateway": GatewayResponse.model_validate(gateway).model_dump(),
+        "sensor": SensorResponse.model_validate(sensor).model_dump(),
+    }
+
+
 @router.post("/buses", response_model=BusResponse, status_code=201)
 async def admin_create_bus(
     data: BusCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)
 ):
+    duplicate = await db.execute(select(Bus.id).where(Bus.registration_number == data.registration_number))
+    if duplicate.scalar_one_or_none():
+        raise HTTPException(409, "Registration number is already in use")
     bus = Bus(id=new_uuid(), **data.model_dump())
     db.add(bus)
     await log_action(db, actor=user["email"], action="CREATE_BUS",
@@ -247,8 +316,21 @@ async def admin_update_bus(
     bus = await db.get(Bus, bus_id)
     if not bus:
         raise HTTPException(404, "Bus not found")
+    if data.registration_number and data.registration_number != bus.registration_number:
+        duplicate = await db.execute(select(Bus.id).where(Bus.registration_number == data.registration_number))
+        if duplicate.scalar_one_or_none():
+            raise HTTPException(409, "Registration number is already in use")
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(bus, field, value)
+    if data.is_active is False:
+        gateways = (await db.execute(select(Gateway).where(Gateway.bus_id == bus_id))).scalars().all()
+        for gateway in gateways:
+            gateway.bus_id = None
+            gateway.status = "offline"
+            gateway.last_seen_at = None
+            gateway.last_error = None
+            gateway.last_count = None
+            gateway.last_count_at = None
     bus.updated_at = utcnow()
     await log_action(db, actor=user["email"], action="UPDATE_BUS",
                      entity_type="bus", entity_id=bus_id)
@@ -264,7 +346,23 @@ async def admin_delete_bus(
     bus = await db.get(Bus, bus_id)
     if not bus:
         raise HTTPException(404, "Bus not found")
-    await db.delete(bus)
+    # Archive instead of deleting so event and passenger-count history remains valid.
+    bus.is_active = False
+    bus.updated_at = utcnow()
+    gateways = (await db.execute(select(Gateway).where(Gateway.bus_id == bus_id))).scalars().all()
+    for gateway in gateways:
+        gateway.bus_id = None
+        gateway.status = "offline"
+        gateway.last_seen_at = None
+        gateway.last_error = None
+        gateway.last_count = None
+        gateway.last_count_at = None
+    assignments = (await db.execute(
+        select(BusRouteAssignment).where(BusRouteAssignment.bus_id == bus_id, BusRouteAssignment.is_active == True)
+    )).scalars().all()
+    for assignment in assignments:
+        assignment.is_active = False
+        assignment.unassigned_at = utcnow()
     await log_action(db, actor=user["email"], action="DELETE_BUS",
                      entity_type="bus", entity_id=bus_id)
     await db.commit()
@@ -505,6 +603,10 @@ async def admin_list_gateways(
 async def admin_create_gateway(
     data: GatewayCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
 ):
+    if data.bus_id:
+        bus = await db.get(Bus, data.bus_id)
+        if not bus or not bus.is_active:
+            raise HTTPException(404, "Active bus not found")
     gw = Gateway(id=new_uuid(), **data.model_dump())
     db.add(gw)
     await log_action(db, actor=user["email"], action="CREATE_GATEWAY",
@@ -522,9 +624,24 @@ async def admin_update_gateway(
     gw = await db.get(Gateway, gw_id)
     if not gw:
         raise HTTPException(404, "Gateway not found")
-    for field, value in data.model_dump(exclude_unset=True).items():
+    changes = data.model_dump(exclude_unset=True)
+    if "bus_id" in changes and changes["bus_id"] is not None:
+        bus = await db.get(Bus, changes["bus_id"])
+        if not bus or not bus.is_active:
+            raise HTTPException(404, "Active bus not found")
+    reassociated = "bus_id" in changes and changes["bus_id"] != gw.bus_id
+    reconfigured = any(key in changes for key in ("serial_port", "baud_rate"))
+    for field, value in changes.items():
         setattr(gw, field, value)
+    if reassociated or reconfigured:
+        gw.status = "offline"
+        gw.last_seen_at = None
+        gw.last_error = None
+        gw.last_count = None
+        gw.last_count_at = None
     gw.updated_at = utcnow()
+    await log_action(db, actor=user["email"], action="UPDATE_GATEWAY_ASSOCIATION",
+                     entity_type="gateway", entity_id=gw_id)
     await db.commit()
     await db.refresh(gw)
     return GatewayResponse.model_validate(gw)
@@ -537,7 +654,17 @@ async def admin_delete_gateway(
     gw = await db.get(Gateway, gw_id)
     if not gw:
         raise HTTPException(404, "Gateway not found")
-    await db.delete(gw)
+    # Unassign the device; occupancy readings retain their bus and timestamp history.
+    gw.bus_id = None
+    gw.status = "offline"
+    gw.last_seen_at = None
+    gw.last_error = None
+    gw.last_count = None
+    gw.last_count_at = None
+    gw.updated_at = utcnow()
+    for sensor in gw.sensors:
+        sensor.status = "offline"
+        sensor.updated_at = utcnow()
     await db.commit()
 
 
@@ -566,6 +693,14 @@ async def admin_list_sensors(
 async def admin_create_sensor(
     data: SensorCreate, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin),
 ):
+    gateway = await db.get(Gateway, data.gateway_id)
+    if not gateway:
+        raise HTTPException(404, "Gateway not found")
+    gateway.status = "offline"
+    gateway.last_seen_at = None
+    gateway.last_error = None
+    gateway.last_count = None
+    gateway.last_count_at = None
     sensor = Sensor(id=new_uuid(), **data.model_dump())
     db.add(sensor)
     await log_action(db, actor=user["email"], action="CREATE_SENSOR",
@@ -583,8 +718,26 @@ async def admin_update_sensor(
     sensor = await db.get(Sensor, sensor_id)
     if not sensor:
         raise HTTPException(404, "Sensor not found")
-    for field, value in data.model_dump(exclude_unset=True).items():
+    changes = data.model_dump(exclude_unset=True)
+    if "gateway_id" in changes:
+        if not changes["gateway_id"]:
+            raise HTTPException(422, "A sensor must remain assigned to a gateway")
+        new_gateway = await db.get(Gateway, changes["gateway_id"])
+        if not new_gateway:
+            raise HTTPException(404, "Gateway not found")
+    old_gateway_id = sensor.gateway_id
+    for field, value in changes.items():
         setattr(sensor, field, value)
+    if "gateway_id" in changes and changes["gateway_id"] != old_gateway_id:
+        for gateway_id in {old_gateway_id, changes["gateway_id"]}:
+            gateway = await db.get(Gateway, gateway_id)
+            if gateway:
+                gateway.status = "offline"
+                gateway.last_seen_at = None
+                gateway.last_error = None
+                gateway.last_count = None
+                gateway.last_count_at = None
+                gateway.updated_at = utcnow()
     sensor.updated_at = utcnow()
     await db.commit()
     await db.refresh(sensor)
@@ -598,7 +751,18 @@ async def admin_delete_sensor(
     sensor = await db.get(Sensor, sensor_id)
     if not sensor:
         raise HTTPException(404, "Sensor not found")
+    gateway = await db.get(Gateway, sensor.gateway_id)
     await db.delete(sensor)
+    if gateway:
+        remaining = (await db.execute(select(Sensor.id).where(
+            Sensor.gateway_id == gateway.id, Sensor.id != sensor_id
+        ).limit(1))).scalar_one_or_none()
+        if remaining is None:
+            gateway.status = "offline"
+            gateway.last_seen_at = None
+            gateway.last_error = None
+            gateway.last_count = None
+            gateway.last_count_at = None
     await db.commit()
 
 
@@ -615,8 +779,8 @@ async def admin_list_events(
     db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
 ):
     """List occupancy events with filters."""
-    query = select(OccupancyEvent)
-    count_query = select(func.count(OccupancyEvent.id))
+    query = select(OccupancyEvent).where(OccupancyEvent.is_simulated == False)
+    count_query = select(func.count(OccupancyEvent.id)).where(OccupancyEvent.is_simulated == False)
 
     if bus_id:
         query = query.where(OccupancyEvent.bus_id == bus_id)
@@ -646,7 +810,7 @@ async def admin_list_snapshots(
     db: AsyncSession = Depends(get_db), _user: dict = Depends(require_admin),
 ):
     """List all occupancy snapshots."""
-    result = await db.execute(select(OccupancySnapshot))
+    result = await db.execute(select(OccupancySnapshot).where(OccupancySnapshot.is_simulated == False))
     return [OccupancySnapshotResponse.model_validate(s) for s in result.scalars().all()]
 
 
@@ -731,7 +895,7 @@ async def admin_analytics_overview(
     )).scalar()
     total_routes = (await db.execute(select(func.count(Route.id)))).scalar()
     total_stops = (await db.execute(select(func.count(Stop.id)))).scalar()
-    total_events = (await db.execute(select(func.count(OccupancyEvent.id)))).scalar()
+    total_events = (await db.execute(select(func.count(OccupancyEvent.id)).where(OccupancyEvent.is_simulated == False))).scalar()
     total_gateways = (await db.execute(select(func.count(Gateway.id)))).scalar()
     total_sensors = (await db.execute(select(func.count(Sensor.id)))).scalar()
     unack_alerts = (await db.execute(
@@ -739,7 +903,7 @@ async def admin_analytics_overview(
     )).scalar()
 
     # Crowd distribution
-    snapshots = (await db.execute(select(OccupancySnapshot))).scalars().all()
+    snapshots = (await db.execute(select(OccupancySnapshot).where(OccupancySnapshot.is_simulated == False))).scalars().all()
     crowd_dist = {"LOW": 0, "MODERATE": 0, "HIGH": 0, "VERY_HIGH": 0, "OVER_CAPACITY": 0, "UNKNOWN": 0}
     for s in snapshots:
         level = s.crowd_level if s.crowd_level in crowd_dist else "UNKNOWN"
@@ -772,7 +936,7 @@ async def admin_analytics_events(
         func.strftime("%Y-%m-%d %H:00", OccupancyEvent.server_timestamp).label("hour"),
         OccupancyEvent.event_type,
         func.count(OccupancyEvent.id).label("count"),
-    ).where(OccupancyEvent.server_timestamp >= cutoff)
+    ).where(OccupancyEvent.server_timestamp >= cutoff, OccupancyEvent.is_simulated == False)
 
     if bus_id:
         query = query.where(OccupancyEvent.bus_id == bus_id)

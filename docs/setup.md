@@ -29,20 +29,34 @@ pip install --only-binary :all: -r requirements.txt
 ```powershell
 copy .env.example .env
 ```
-The checked-in example defaults to SQLite and works for local development without external services. Replace the placeholder JWT and device keys with random values before use, including local demos.
+The checked-in example defaults to SQLite and works for local development without external services. Replace the placeholder JWT and device keys before using the application.
 
-### 4. Seed Demo Data
-```powershell
-python seed.py
-```
+### 4. Create the First Administrator and Register Real Data
 
-Seeding adds clearly labelled demo buses/routes/stops and the documented demo admin credentials. To create only your own first administrator without adding demo transport records, run:
+For an existing local SQLite database, run the additive migration first. For PostgreSQL/Supabase, apply the forward SQL files in `supabase/migrations/` in timestamp order before creating an admin.
 
 ```powershell
 python create_admin.py
 ```
 
-The command prompts for an email, display name, and password without echoing the password. After creating the first account, sign in at `http://localhost:5173/admin/login`. Existing administrators can create additional administrator accounts from the protected API.
+The command prompts for an email, display name, and password without echoing the password. After creating the first account, sign in at `http://localhost:5173/admin/login`. Existing administrators can create additional administrator accounts from the protected API. Add actual buses from **Bus Management**. The legacy `python seed.py` command is disabled and inserts no records. After applying the database migrations, preview old seed rows with `python cleanup_seed_data.py`; use `--apply` only after reviewing the exact IDs.
+
+### Import an attributed GTFS feed
+
+For local SQLite, from `backend/`, choose SQLite explicitly if your `.env` points to another database, then run the importer with the correct source and license details:
+
+```powershell
+$env:DATABASE_URL = 'sqlite+aiosqlite:///./smart_bus.db'
+python import_gtfs.py ..\path\to\feed.zip `
+  --source-name 'Publisher and feed catalog name' `
+  --source-url 'https://source.example/feed' `
+  --license-name 'License identifier' `
+  --data-quality-note 'Known coverage or accuracy limitations' `
+  --activate
+Remove-Item Env:DATABASE_URL
+```
+
+The importer validates before writing, retains feed attribution and version metadata, and commits all supported GTFS records in one transaction. For PostgreSQL/Supabase, apply `20261130000000_transit_gtfs_tables.sql` after prior migrations and configure the importer’s database URL deliberately. The supplied BMTC community feed is under ODbL per its publisher; retain attribution and the share-alike notice if redistributing an adapted database. Its schedule caveat is displayed in the public Routes pages.
 
 Alternatively, in a local `APP_ENV=development` setup, use **Create the initial admin account** from the admin login page. This one-time signup is disabled outside development/test environments and closes automatically after the first admin is created.
 
@@ -50,6 +64,8 @@ Alternatively, in a local `APP_ENV=development` setup, use **Create the initial 
 ```powershell
 uvicorn app.main:app --reload --port 8000
 ```
+
+To view the GTFS feed imported into the local SQLite database, set `$env:DATABASE_URL = 'sqlite+aiosqlite:///./smart_bus.db'` in that same PowerShell session before starting Uvicorn. The remote PostgreSQL import attempt failed on disk capacity and its migration state is not visible through the current backend connection. Do not switch to PostgreSQL expecting this feed to be loaded; resolve the database target and capacity, then apply/verify the migration and import.
 
 The API is now available at `http://localhost:8000`. Visit `http://localhost:8000/docs` for Swagger UI.
 

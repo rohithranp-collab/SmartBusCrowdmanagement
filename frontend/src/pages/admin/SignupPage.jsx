@@ -77,7 +77,7 @@ function SignupPage() {
           ) : (
             <>
               <div className="alert alert-info" role="note">
-                This one-time setup creates an admin account only. It does not add demo bus data.
+                This one-time setup creates an admin account only. Register buses from Bus Management after signing in.
               </div>
               {error && <div className="alert alert-danger" role="alert">{error}</div>}
               <form onSubmit={submit}>

@@ -6,7 +6,11 @@ import { getCrowdInfo, getFreshnessInfo, getOccupancyBarColor, timeAgo } from '.
  */
 function OccupancyDisplay({ occupancy, compact = false }) {
   if (!occupancy) {
-    return <span className="badge badge-unavailable">No data</span>;
+    return <span className="badge badge-unavailable">No passenger count data available</span>;
+  }
+
+  if (occupancy.data_quality === 'UNAVAILABLE' || occupancy.is_simulated) {
+    return <span className="badge badge-unavailable">No passenger count data available</span>;
   }
 
   const crowd = getCrowdInfo(occupancy.crowd_level);
@@ -17,6 +21,7 @@ function OccupancyDisplay({ occupancy, compact = false }) {
     return (
       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
         <span className={`badge ${crowd.className}`}>{crowd.label}</span>
+        <span className={`badge ${freshness.className}`}>{freshness.label}</span>
         <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
           {occupancy.current_occupancy}/{occupancy.capacity}
         </span>
@@ -60,11 +65,6 @@ function OccupancyDisplay({ occupancy, compact = false }) {
         <span>Updated: {timeAgo(occupancy.last_event_at || occupancy.updated_at)}</span>
       </div>
 
-      {occupancy.is_simulated && (
-        <div style={{ marginTop: 'var(--space-sm)' }}>
-          <span className="badge badge-simulated">⚠ SIMULATION</span>
-        </div>
-      )}
     </div>
   );
 }

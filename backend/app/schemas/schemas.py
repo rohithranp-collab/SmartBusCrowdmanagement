@@ -5,7 +5,7 @@ Pydantic schemas for request/response validation.
 from datetime import datetime
 from typing import Optional, List
 import re
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, computed_field
 
 
 # ─── Bus Schemas ───────────────────────────────────────────────
@@ -19,6 +19,14 @@ class BusCreate(BaseModel):
     vehicle_type: Optional[str] = Field(None, max_length=50)
     notes: Optional[str] = None
 
+    @field_validator("registration_number")
+    @classmethod
+    def normalize_registration_number(cls, value: str) -> str:
+        value = value.strip().upper()
+        if not value:
+            raise ValueError("Registration number cannot be blank")
+        return value
+
 
 class BusUpdate(BaseModel):
     registration_number: Optional[str] = Field(None, min_length=1, max_length=50)
@@ -28,6 +36,16 @@ class BusUpdate(BaseModel):
     is_active: Optional[bool] = None
     vehicle_type: Optional[str] = Field(None, max_length=50)
     notes: Optional[str] = None
+
+    @field_validator("registration_number")
+    @classmethod
+    def normalize_registration_number(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        value = value.strip().upper()
+        if not value:
+            raise ValueError("Registration number cannot be blank")
+        return value
 
 
 class BusResponse(BaseModel):
@@ -160,7 +178,7 @@ class BusRouteAssignmentResponse(BaseModel):
 class GatewayCreate(BaseModel):
     gateway_identifier: str = Field(..., min_length=1, max_length=100)
     bus_id: Optional[str] = None
-    status: str = "offline"
+    status: str = Field("offline", pattern=r"^offline$")
     firmware_version: Optional[str] = None
     notes: Optional[str] = None
 
@@ -168,7 +186,8 @@ class GatewayCreate(BaseModel):
 class GatewayUpdate(BaseModel):
     gateway_identifier: Optional[str] = Field(None, min_length=1, max_length=100)
     bus_id: Optional[str] = None
-    status: Optional[str] = None
+    serial_port: Optional[str] = Field(None, max_length=100)
+    baud_rate: Optional[int] = Field(None, ge=300, le=2000000)
     firmware_version: Optional[str] = None
     notes: Optional[str] = None
 
@@ -179,12 +198,54 @@ class GatewayResponse(BaseModel):
     bus_id: Optional[str] = None
     status: str
     last_seen_at: Optional[datetime] = None
+    serial_port: Optional[str] = None
+    baud_rate: Optional[int] = None
+    last_error: Optional[str] = None
+    last_count: Optional[int] = None
+    last_count_at: Optional[datetime] = None
     firmware_version: Optional[str] = None
     notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @computed_field
+    @property
+    def connection_state(self) -> str:
+        from datetime import datetime, timezone
+        from app.core.config import settings
+        if not self.bus_id:
+            return "not_assigned"
+        if self.status == "error":
+            return "error"
+        if self.status in ("connected", "connecting", "offline") and self.last_seen_at:
+            seen = self.last_seen_at
+            if seen.tzinfo is None:
+                seen = seen.replace(tzinfo=timezone.utc)
+            fresh = (datetime.now(timezone.utc) - seen).total_seconds() <= settings.GATEWAY_HEARTBEAT_TIMEOUT_SECONDS
+            if self.status == "connecting":
+                return "connecting" if fresh else "disconnected"
+            if fresh and self.status == "connected":
+                return "connected"
+            if not fresh:
+                return "disconnected"
+        return "assigned_offline"
+
+
+class BusSensorConnectionCreate(BaseModel):
+    gateway_identifier: str = Field(..., min_length=1, max_length=100)
+    sensor_identifier: str = Field(..., min_length=1, max_length=100)
+    sensor_type: str = Field("IR_BEAM", min_length=1, max_length=50)
+    position: str = Field("entry", pattern=r"^(entry|exit)$")
+    serial_port: str = Field(..., min_length=1, max_length=100)
+    baud_rate: int = Field(9600, ge=300, le=2000000)
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    gateway_identifier: str = Field(..., min_length=1, max_length=100)
+    status: str = Field("connected", pattern=r"^(connecting|connected|error)$")
+    error_message: Optional[str] = Field(None, max_length=500)
 
 
 # ─── Sensor Schemas ───────────────────────────────────────────
@@ -194,7 +255,7 @@ class SensorCreate(BaseModel):
     gateway_id: str
     sensor_type: str = Field(..., min_length=1, max_length=50)
     position: str = Field(..., pattern=r"^(entry|exit)$")
-    status: str = "offline"
+    status: str = Field("offline", pattern=r"^offline$")
     config_metadata: Optional[str] = None
 
 
@@ -203,7 +264,6 @@ class SensorUpdate(BaseModel):
     gateway_id: Optional[str] = None
     sensor_type: Optional[str] = Field(None, min_length=1, max_length=50)
     position: Optional[str] = Field(None, pattern=r"^(entry|exit)$")
-    status: Optional[str] = None
     config_metadata: Optional[str] = None
 
 
@@ -235,6 +295,14 @@ class OccupancyEventCreate(BaseModel):
     event_timestamp: datetime
     sequence_number: Optional[int] = None
     is_simulated: bool = False
+
+
+class OccupancyReadingCreate(BaseModel):
+    """Absolute onboard occupancy; never use for cumulative detections."""
+    gateway_identifier: str = Field(..., min_length=1, max_length=100)
+    passenger_count: int = Field(..., ge=0, le=10000)
+
+    model_config = {"extra": "forbid"}
 
 
 class OccupancyEventResponse(BaseModel):

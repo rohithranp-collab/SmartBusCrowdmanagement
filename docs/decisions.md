@@ -6,4 +6,4 @@
 - **Shared device key for the proposed sensor contract:** The single configured key makes local gateway integration testable. Per-gateway credentials, rotation, and rate limiting are needed before public deployment.
 - **REST polling instead of realtime:** Passenger occupancy remains available through the public REST API. The bus detail page polls every 15 seconds, while realtime infrastructure is deferred.
 - **Rejected anomalous exits:** When an EXIT quantity exceeds the current estimate, the event is preserved as rejected and occupancy is not silently clamped. Administrators can review and reconcile without deleting history.
-- **Clearly labelled demo records:** Seed buses/routes/stops are prefixed as demo data. Demo coordinates are illustrative and must not be read as live fleet locations.
+- **No automatic transport seed data:** Setup creates schema only. Administrators add actual fleet records; the retired seed command no longer inserts demo records.

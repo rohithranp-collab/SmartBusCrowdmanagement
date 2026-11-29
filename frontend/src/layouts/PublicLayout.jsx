@@ -1,6 +1,6 @@
 import React from 'react';
 import { Outlet, Link, useLocation } from 'react-router-dom';
-import { Bus, Map, Info, LayoutDashboard } from 'lucide-react';
+import { Bus, Map, Info, LayoutDashboard, LocateFixed, TrendingUp } from 'lucide-react';
 
 function PublicLayout() {
   const location = useLocation();
@@ -9,6 +9,8 @@ function PublicLayout() {
     { to: '/', label: 'Home', icon: LayoutDashboard },
     { to: '/buses', label: 'Buses', icon: Bus },
     { to: '/routes', label: 'Routes', icon: Map },
+    { to: '/live-map', label: 'Live Map', icon: LocateFixed },
+    { to: '/predictions', label: 'Predictions', icon: TrendingUp },
     { to: '/about', label: 'About', icon: Info },
   ];
 
@@ -90,7 +92,7 @@ function PublicLayout() {
         textAlign: 'center',
       }}>
         <div className="container">
-          <p>Smart Bus Crowd Management System — Academic Prototype</p>
+          <p>Smart Bus Crowd Management System</p>
           <p style={{ marginTop: 'var(--space-xs)', opacity: 0.6 }}>
             Occupancy data shown is an estimate based on sensor events. Not official transit information.
           </p>

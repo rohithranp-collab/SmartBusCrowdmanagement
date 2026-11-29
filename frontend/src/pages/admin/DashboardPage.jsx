@@ -17,8 +17,8 @@ const CROWD_COLORS = {
 
 function DashboardPage() {
   const { data: overview, loading, error, refetch } = useApi(() => adminApi.getOverview());
-  const { data: snapshots } = useApi(() => adminApi.getSnapshots());
-  const { data: alerts } = useApi(() => adminApi.getAlerts({ is_acknowledged: false, page_size: 5 }));
+  const { data: snapshots, error: snapshotError, refetch: refetchSnapshots } = useApi(() => adminApi.getSnapshots());
+  const { data: alerts, loading: alertsLoading, error: alertsError, refetch: refetchAlerts } = useApi(() => adminApi.getAlerts({ is_acknowledged: false, page_size: 5 }));
 
   if (loading) return <LoadingSpinner message="Loading dashboard..." />;
   if (error) return <ErrorState message={error} onRetry={refetch} />;
@@ -62,6 +62,10 @@ function DashboardPage() {
         ))}
       </div>
 
+      {overview.total_buses === 0 && <div className="alert alert-info">No buses have been registered yet. Add a bus to get started.</div>}
+      {snapshotError && <div className="alert alert-danger">Could not load occupancy data. <button className="btn btn-secondary btn-sm" onClick={refetchSnapshots}>Retry</button></div>}
+      {alertsError && <div className="alert alert-danger">Could not load alerts. <button className="btn btn-secondary btn-sm" onClick={refetchAlerts}>Retry</button></div>}
+
       <div className="grid-2" style={{ marginBottom: 'var(--space-xl)' }}>
         {/* Crowd Distribution */}
         <div className="card">
@@ -87,7 +91,7 @@ function DashboardPage() {
         {/* Recent Alerts */}
         <div className="card">
           <h3 className="card-title">Unacknowledged Alerts</h3>
-          {!alerts?.items?.length ? (
+          {alertsLoading ? <p style={{ color: 'var(--color-text-muted)' }}>Loading alerts…</p> : !alerts?.items?.length ? (
             <p style={{ color: 'var(--color-text-muted)', textAlign: 'center', padding: 'var(--space-xl)' }}>
               No pending alerts ✓
             </p>
@@ -137,10 +141,10 @@ function DashboardPage() {
                   return (
                     <tr key={s.id}>
                       <td style={{ fontWeight: 600 }}>{s.bus_id.substring(0, 15)}</td>
-                      <td>{s.current_occupancy}</td>
+                      <td>{s.data_quality === 'UNAVAILABLE' ? 'No data' : s.current_occupancy}</td>
                       <td>{s.capacity}</td>
-                      <td>{s.occupancy_percentage.toFixed(1)}%</td>
-                      <td><span className={`badge ${crowd.className}`}>{crowd.label}</span></td>
+                      <td>{s.data_quality === 'UNAVAILABLE' ? '—' : `${s.occupancy_percentage.toFixed(1)}%`}</td>
+                      <td>{s.data_quality === 'UNAVAILABLE' ? '—' : <span className={`badge ${crowd.className}`}>{crowd.label}</span>}</td>
                       <td><span className={`badge badge-${s.data_quality.toLowerCase()}`}>{s.data_quality}</span></td>
                     </tr>
                   );

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Column, String, Integer, Float, Boolean, DateTime, Text, ForeignKey,
-    UniqueConstraint, Index, CheckConstraint, Enum as SAEnum,
+    ForeignKeyConstraint, UniqueConstraint, Index, CheckConstraint, Enum as SAEnum,
 )
 from sqlalchemy.orm import relationship
 from app.db.base import Base
@@ -134,8 +134,13 @@ class Gateway(Base):
     id = Column(String(50), primary_key=True, default=new_uuid)
     gateway_identifier = Column(String(100), unique=True, nullable=False, index=True)
     bus_id = Column(String(50), ForeignKey("buses.id", ondelete="SET NULL"), nullable=True)
-    status = Column(String(20), default="offline", nullable=False)  # online, offline, error
+    status = Column(String(20), default="offline", nullable=False)  # offline, connecting, connected, error
     last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    serial_port = Column(String(100), nullable=True)
+    baud_rate = Column(Integer, nullable=True)
+    last_error = Column(Text, nullable=True)
+    last_count = Column(Integer, nullable=True)
+    last_count_at = Column(DateTime(timezone=True), nullable=True)
     firmware_version = Column(String(50), nullable=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -217,6 +222,21 @@ class OccupancySnapshot(Base):
     bus = relationship("Bus", back_populates="occupancy_snapshot")
 
 
+class OccupancyReading(Base):
+    """A timestamped absolute onboard occupancy reading from a device."""
+    __tablename__ = "occupancy_readings"
+
+    id = Column(String(50), primary_key=True, default=new_uuid)
+    bus_id = Column(String(50), ForeignKey("buses.id", ondelete="CASCADE"), nullable=False, index=True)
+    gateway_id = Column(String(50), ForeignKey("gateways.id", ondelete="SET NULL"), nullable=True, index=True)
+    passenger_count = Column(Integer, nullable=False)
+    recorded_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    source = Column(String(100), nullable=False, default="serial")
+
+    __table_args__ = (CheckConstraint("passenger_count >= 0", name="ck_reading_count_nonneg"),)
+    bus = relationship("Bus")
+
+
 # ─── AdminUser ────────────────────────────────────────────────
 
 class AdminUser(Base):
@@ -249,6 +269,161 @@ class Alert(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     bus = relationship("Bus", back_populates="alerts")
+
+
+# GTFS tables are kept separate from the prototype's simpler Route/Stop tables.
+# GTFS route IDs can share public route numbers and have multiple trip patterns.
+class TransitFeedImport(Base):
+    __tablename__ = "transit_feed_imports"
+
+    id = Column(String(40), primary_key=True)
+    file_name = Column(String(255), nullable=False)
+    sha256 = Column(String(64), nullable=False, unique=True)
+    publisher_name = Column(String(200), nullable=True)
+    publisher_url = Column(Text, nullable=True)
+    source_name = Column(String(200), nullable=False)
+    source_url = Column(Text, nullable=False)
+    license_name = Column(String(100), nullable=False)
+    feed_version = Column(String(100), nullable=True)
+    feed_start_date = Column(String(8), nullable=True)
+    feed_end_date = Column(String(8), nullable=True)
+    agency_timezone = Column(String(100), nullable=True)
+    imported_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    is_active = Column(Boolean, default=False, nullable=False)
+    data_quality_note = Column(Text, nullable=True)
+
+
+class TransitFeedAttribution(Base):
+    __tablename__ = "transit_feed_attributions"
+
+    feed_id = Column(String(40), ForeignKey("transit_feed_imports.id", ondelete="CASCADE"), primary_key=True)
+    attribution_id = Column(String(100), primary_key=True)
+    organization_name = Column(String(200), nullable=True)
+    is_producer = Column(Boolean, nullable=True)
+    is_operator = Column(Boolean, nullable=True)
+    is_authority = Column(Boolean, nullable=True)
+    attribution_url = Column(Text, nullable=True)
+
+
+class TransitFeedRoute(Base):
+    __tablename__ = "transit_feed_routes"
+
+    feed_id = Column(String(40), ForeignKey("transit_feed_imports.id", ondelete="CASCADE"), primary_key=True)
+    gtfs_route_id = Column(String(100), primary_key=True)
+    agency_id = Column(String(100), nullable=True)
+    route_short_name = Column(String(100), nullable=True, index=True)
+    route_long_name = Column(String(255), nullable=True)
+    route_desc = Column(Text, nullable=True)
+    route_type = Column(Integer, nullable=False)
+    route_url = Column(Text, nullable=True)
+
+
+class TransitFeedStop(Base):
+    __tablename__ = "transit_feed_stops"
+
+    feed_id = Column(String(40), ForeignKey("transit_feed_imports.id", ondelete="CASCADE"), primary_key=True)
+    gtfs_stop_id = Column(String(100), primary_key=True)
+    stop_code = Column(String(100), nullable=True)
+    stop_name = Column(String(255), nullable=False, index=True)
+    stop_desc = Column(Text, nullable=True)
+    latitude = Column(Float, nullable=False)
+    longitude = Column(Float, nullable=False)
+    zone_id = Column(String(100), nullable=True)
+    stop_url = Column(Text, nullable=True)
+    location_type = Column(Integer, nullable=True)
+    parent_station = Column(String(100), nullable=True)
+    platform_code = Column(String(100), nullable=True)
+    wheelchair_boarding = Column(Integer, nullable=True)
+
+
+class TransitFeedTrip(Base):
+    __tablename__ = "transit_feed_trips"
+
+    feed_id = Column(String(40), ForeignKey("transit_feed_imports.id", ondelete="CASCADE"), primary_key=True)
+    gtfs_trip_id = Column(String(100), primary_key=True)
+    gtfs_route_id = Column(String(100), nullable=False)
+    service_id = Column(String(100), nullable=False)
+    trip_headsign = Column(String(255), nullable=True)
+    trip_short_name = Column(String(100), nullable=True)
+    direction_id = Column(Integer, nullable=True)
+    shape_id = Column(String(100), nullable=True, index=True)
+    wheelchair_accessible = Column(Integer, nullable=True)
+    bikes_allowed = Column(Integer, nullable=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["feed_id", "gtfs_route_id"],
+            ["transit_feed_routes.feed_id", "transit_feed_routes.gtfs_route_id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+
+class TransitFeedCalendar(Base):
+    __tablename__ = "transit_feed_calendars"
+
+    feed_id = Column(String(40), ForeignKey("transit_feed_imports.id", ondelete="CASCADE"), primary_key=True)
+    service_id = Column(String(100), primary_key=True)
+    monday = Column(Boolean, nullable=False)
+    tuesday = Column(Boolean, nullable=False)
+    wednesday = Column(Boolean, nullable=False)
+    thursday = Column(Boolean, nullable=False)
+    friday = Column(Boolean, nullable=False)
+    saturday = Column(Boolean, nullable=False)
+    sunday = Column(Boolean, nullable=False)
+    start_date = Column(String(8), nullable=False)
+    end_date = Column(String(8), nullable=False)
+
+
+class TransitFeedCalendarDate(Base):
+    __tablename__ = "transit_feed_calendar_dates"
+
+    feed_id = Column(String(40), ForeignKey("transit_feed_imports.id", ondelete="CASCADE"), primary_key=True)
+    service_id = Column(String(100), primary_key=True)
+    service_date = Column(String(8), primary_key=True)
+    exception_type = Column(Integer, nullable=False)
+
+
+class TransitFeedStopTime(Base):
+    __tablename__ = "transit_feed_stop_times"
+
+    feed_id = Column(String(40), primary_key=True)
+    gtfs_trip_id = Column(String(100), primary_key=True)
+    stop_sequence = Column(Integer, primary_key=True)
+    gtfs_stop_id = Column(String(100), nullable=False)
+    arrival_time = Column(String(20), nullable=True)
+    departure_time = Column(String(20), nullable=True)
+    shape_dist_traveled = Column(Float, nullable=True)
+    timepoint = Column(Integer, nullable=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["feed_id", "gtfs_trip_id"],
+            ["transit_feed_trips.feed_id", "transit_feed_trips.gtfs_trip_id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["feed_id", "gtfs_stop_id"],
+            ["transit_feed_stops.feed_id", "transit_feed_stops.gtfs_stop_id"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_transit_feed_stop_times_stop", "feed_id", "gtfs_stop_id"),
+    )
+
+
+class TransitFeedShapePoint(Base):
+    __tablename__ = "transit_feed_shape_points"
+
+    feed_id = Column(String(40), primary_key=True)
+    shape_id = Column(String(100), primary_key=True)
+    point_sequence = Column(Integer, primary_key=True)
+    latitude = Column(Float, nullable=False)
+    longitude = Column(Float, nullable=False)
+    shape_dist_traveled = Column(Float, nullable=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(["feed_id"], ["transit_feed_imports.id"], ondelete="CASCADE"),
+    )
 
 
 # ─── AuditLog ─────────────────────────────────────────────────

@@ -7,19 +7,57 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, func
+from sqlalchemy import select, func, and_, or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.session import get_db
-from app.models.models import Bus, Route, Stop, RouteStop, OccupancySnapshot, BusRouteAssignment
+from app.models.models import (
+    Bus, Route, Stop, RouteStop, OccupancySnapshot, BusRouteAssignment,
+    OccupancyReading, Gateway, Sensor, TransitFeedImport, TransitFeedRoute,
+    TransitFeedStop, TransitFeedTrip, TransitFeedStopTime, TransitFeedShapePoint,
+)
 from app.schemas.schemas import (
     BusPublicResponse, RouteResponse, StopResponse, OccupancyPublicResponse,
     RouteStopResponse, PaginatedResponse,
+    GatewayResponse,
 )
 from app.services.occupancy_service import calculate_freshness
 
 router = APIRouter(prefix="/api/v1/public", tags=["Public"])
+
+
+async def get_active_transit_feed(db: AsyncSession):
+    try:
+        result = await db.execute(
+            select(TransitFeedImport).where(TransitFeedImport.is_active == True)
+            .order_by(TransitFeedImport.imported_at.desc()).limit(1)
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Transit feed schema is not available in the configured database; apply the GTFS migration and import a feed",
+        ) from exc
+    feed = result.scalar_one_or_none()
+    if not feed:
+        raise HTTPException(status_code=503, detail="Transit route data is not available")
+    return feed
+
+
+def transit_feed_summary(feed: TransitFeedImport) -> dict:
+    return {
+        "source_name": feed.source_name,
+        "source_url": feed.source_url,
+        "publisher_name": feed.publisher_name,
+        "publisher_url": feed.publisher_url,
+        "license_name": feed.license_name,
+        "feed_version": feed.feed_version,
+        "feed_start_date": feed.feed_start_date,
+        "feed_end_date": feed.feed_end_date,
+        "agency_timezone": feed.agency_timezone,
+        "data_quality_note": feed.data_quality_note,
+    }
 
 
 # ─── Buses ────────────────────────────────────────────────────
@@ -81,6 +119,38 @@ async def get_bus(bus_id: str, db: AsyncSession = Depends(get_db)):
     return BusPublicResponse.model_validate(bus)
 
 
+@router.get("/buses/{bus_id}/sensors")
+async def get_bus_sensor_status(bus_id: str, db: AsyncSession = Depends(get_db)):
+    """Expose association and verified connection state without local port details."""
+    bus = await db.get(Bus, bus_id)
+    if not bus or not bus.is_active:
+        raise HTTPException(status_code=404, detail="Bus not found")
+    gateways = (await db.execute(select(Gateway).where(Gateway.bus_id == bus_id))).scalars().all()
+    result = []
+    for gateway in gateways:
+        sensors = (await db.execute(select(Sensor).where(Sensor.gateway_id == gateway.id))).scalars().all()
+        gateway_data = GatewayResponse.model_validate(gateway)
+        if sensors:
+            result.extend({
+                "sensor_identifier": sensor.sensor_identifier,
+                "sensor_type": sensor.sensor_type,
+                "position": sensor.position,
+                "connection_state": gateway_data.connection_state,
+                "last_seen_at": gateway.last_seen_at,
+                "last_error": gateway.last_error if gateway_data.connection_state == "error" else None,
+            } for sensor in sensors)
+        else:
+            result.append({
+                "sensor_identifier": None,
+                "sensor_type": None,
+                "position": None,
+                "connection_state": gateway_data.connection_state,
+                "last_seen_at": gateway.last_seen_at,
+                "last_error": gateway.last_error if gateway_data.connection_state == "error" else None,
+            })
+    return {"bus_id": bus_id, "sensors": result}
+
+
 # ─── Routes ───────────────────────────────────────────────────
 
 @router.get("/routes", response_model=PaginatedResponse)
@@ -139,6 +209,200 @@ async def get_route(route_id: str, db: AsyncSession = Depends(get_db)):
     }
 
 
+@router.get("/transit/routes")
+async def list_transit_routes(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    search: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """List records from the active, attributed GTFS feed."""
+    feed = await get_active_transit_feed(db)
+    query = select(TransitFeedRoute).where(TransitFeedRoute.feed_id == feed.id)
+    count_query = select(func.count(TransitFeedRoute.gtfs_route_id)).where(
+        TransitFeedRoute.feed_id == feed.id
+    )
+    if search:
+        term = f"%{search.strip()}%"
+        filter_by_search = or_(
+            TransitFeedRoute.route_short_name.ilike(term),
+            TransitFeedRoute.route_long_name.ilike(term),
+            TransitFeedRoute.gtfs_route_id.ilike(term),
+        )
+        query = query.where(filter_by_search)
+        count_query = count_query.where(filter_by_search)
+
+    total = (await db.execute(count_query)).scalar_one()
+    routes = (await db.execute(
+        query.order_by(
+            TransitFeedRoute.route_short_name,
+            TransitFeedRoute.route_long_name,
+            TransitFeedRoute.gtfs_route_id,
+        ).offset((page - 1) * page_size).limit(page_size)
+    )).scalars().all()
+
+    return {
+        "items": [{
+            "id": route.gtfs_route_id,
+            "route_short_name": route.route_short_name,
+            "route_long_name": route.route_long_name,
+            "route_desc": route.route_desc,
+            "route_type": route.route_type,
+        } for route in routes],
+        "feed": transit_feed_summary(feed),
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size if total else 0,
+    }
+
+
+@router.get("/transit/routes/{route_id}")
+async def get_transit_route(
+    route_id: str,
+    pattern_page: int = Query(1, ge=1),
+    pattern_page_size: int = Query(10, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return the route plus paginated direction/shape patterns and their ordered stops."""
+    feed = await get_active_transit_feed(db)
+    route_result = await db.execute(select(TransitFeedRoute).where(
+        TransitFeedRoute.feed_id == feed.id,
+        TransitFeedRoute.gtfs_route_id == route_id,
+    ))
+    route = route_result.scalar_one_or_none()
+    if not route:
+        raise HTTPException(status_code=404, detail="Transit route not found")
+
+    base_patterns = select(
+        TransitFeedTrip.direction_id,
+        TransitFeedTrip.trip_headsign,
+        TransitFeedTrip.shape_id,
+    ).where(
+        TransitFeedTrip.feed_id == feed.id,
+        TransitFeedTrip.gtfs_route_id == route_id,
+    ).group_by(
+        TransitFeedTrip.direction_id,
+        TransitFeedTrip.trip_headsign,
+        TransitFeedTrip.shape_id,
+    ).subquery()
+    total_patterns = (await db.execute(
+        select(func.count()).select_from(base_patterns)
+    )).scalar_one()
+
+    patterns = (await db.execute(
+        select(
+            func.min(TransitFeedTrip.gtfs_trip_id).label("representative_trip_id"),
+            TransitFeedTrip.direction_id,
+            TransitFeedTrip.trip_headsign,
+            TransitFeedTrip.shape_id,
+        ).where(
+            TransitFeedTrip.feed_id == feed.id,
+            TransitFeedTrip.gtfs_route_id == route_id,
+        ).group_by(
+            TransitFeedTrip.direction_id,
+            TransitFeedTrip.trip_headsign,
+            TransitFeedTrip.shape_id,
+        ).order_by(
+            TransitFeedTrip.direction_id,
+            TransitFeedTrip.trip_headsign,
+            TransitFeedTrip.shape_id,
+        ).offset((pattern_page - 1) * pattern_page_size).limit(pattern_page_size)
+    )).all()
+
+    trip_ids = [pattern.representative_trip_id for pattern in patterns]
+    stops_by_trip = {trip_id: [] for trip_id in trip_ids}
+    if trip_ids:
+        stop_rows = (await db.execute(
+            select(
+                TransitFeedStopTime.gtfs_trip_id,
+                TransitFeedStopTime.stop_sequence,
+                TransitFeedStopTime.arrival_time,
+                TransitFeedStopTime.departure_time,
+                TransitFeedStop.gtfs_stop_id,
+                TransitFeedStop.stop_name,
+                TransitFeedStop.latitude,
+                TransitFeedStop.longitude,
+            ).join(
+                TransitFeedStop,
+                and_(
+                    TransitFeedStop.feed_id == TransitFeedStopTime.feed_id,
+                    TransitFeedStop.gtfs_stop_id == TransitFeedStopTime.gtfs_stop_id,
+                ),
+            ).where(
+                TransitFeedStopTime.feed_id == feed.id,
+                TransitFeedStopTime.gtfs_trip_id.in_(trip_ids),
+            ).order_by(TransitFeedStopTime.gtfs_trip_id, TransitFeedStopTime.stop_sequence)
+        )).all()
+        for row in stop_rows:
+            stops_by_trip[row.gtfs_trip_id].append({
+                "stop_id": row.gtfs_stop_id,
+                "stop_order": row.stop_sequence,
+                "name": row.stop_name,
+                "latitude": row.latitude,
+                "longitude": row.longitude,
+                "scheduled_arrival": row.arrival_time,
+                "scheduled_departure": row.departure_time,
+            })
+
+    return {
+        "id": route.gtfs_route_id,
+        "route_short_name": route.route_short_name,
+        "route_long_name": route.route_long_name,
+        "route_desc": route.route_desc,
+        "route_type": route.route_type,
+        "feed": transit_feed_summary(feed),
+        "patterns": [{
+            "trip_id": pattern.representative_trip_id,
+            "direction_id": pattern.direction_id,
+            "headsign": pattern.trip_headsign,
+            "shape_id": pattern.shape_id,
+            "stops": stops_by_trip[pattern.representative_trip_id],
+        } for pattern in patterns],
+        "pattern_page": pattern_page,
+        "pattern_page_size": pattern_page_size,
+        "total_patterns": total_patterns,
+        "total_pattern_pages": (total_patterns + pattern_page_size - 1) // pattern_page_size if total_patterns else 0,
+    }
+
+
+@router.get("/transit/routes/{route_id}/shapes/{shape_id}")
+async def get_transit_route_shape(
+    route_id: str,
+    shape_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Return a stored GTFS shape only when a trip on this route references it."""
+    feed = await get_active_transit_feed(db)
+    route_result = await db.execute(select(TransitFeedTrip.gtfs_trip_id).where(
+        TransitFeedTrip.feed_id == feed.id,
+        TransitFeedTrip.gtfs_route_id == route_id,
+        TransitFeedTrip.shape_id == shape_id,
+    ).limit(1))
+    if route_result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Route shape not found")
+
+    points = (await db.execute(
+        select(
+            TransitFeedShapePoint.point_sequence,
+            TransitFeedShapePoint.latitude,
+            TransitFeedShapePoint.longitude,
+        ).where(
+            TransitFeedShapePoint.feed_id == feed.id,
+            TransitFeedShapePoint.shape_id == shape_id,
+        ).order_by(TransitFeedShapePoint.point_sequence)
+    )).all()
+    if not points:
+        raise HTTPException(status_code=404, detail="Shape geometry is unavailable")
+    return {
+        "route_id": route_id,
+        "shape_id": shape_id,
+        "points": [{"sequence": point.point_sequence, "latitude": point.latitude,
+                    "longitude": point.longitude} for point in points],
+        "feed": transit_feed_summary(feed),
+    }
+
+
 # ─── Stops ────────────────────────────────────────────────────
 
 @router.get("/stops", response_model=PaginatedResponse)
@@ -192,7 +456,7 @@ async def list_occupancy(
     result = await db.execute(
         select(OccupancySnapshot, Bus)
         .join(Bus, OccupancySnapshot.bus_id == Bus.id)
-        .where(Bus.is_active == True)
+        .where(Bus.is_active == True, OccupancySnapshot.is_simulated == False)
     )
     rows = result.all()
 
@@ -222,7 +486,7 @@ async def get_bus_occupancy(bus_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(OccupancySnapshot, Bus)
         .join(Bus, OccupancySnapshot.bus_id == Bus.id)
-        .where(Bus.id == bus_id, Bus.is_active == True)
+        .where(Bus.id == bus_id, Bus.is_active == True, OccupancySnapshot.is_simulated == False)
     )
     row = result.one_or_none()
 
@@ -261,3 +525,26 @@ async def get_bus_occupancy(bus_id: str, db: AsyncSession = Depends(get_db)):
         is_simulated=snapshot.is_simulated,
         updated_at=snapshot.updated_at,
     )
+
+
+@router.get("/occupancy/{bus_id}/history")
+async def get_bus_occupancy_history(
+    bus_id: str,
+    limit: int = Query(100, ge=1, le=1000),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return recent changed absolute readings for one active bus."""
+    bus = await db.get(Bus, bus_id)
+    if not bus or not bus.is_active:
+        raise HTTPException(status_code=404, detail="Bus not found")
+    result = await db.execute(
+        select(OccupancyReading)
+        .where(OccupancyReading.bus_id == bus_id)
+        .order_by(OccupancyReading.recorded_at.desc())
+        .limit(limit)
+    )
+    return [
+        {"bus_id": row.bus_id, "passenger_count": row.passenger_count,
+         "recorded_at": row.recorded_at, "source": row.source}
+        for row in result.scalars().all()
+    ]

@@ -52,11 +52,24 @@ export const publicApi = {
     return request(`/api/v1/public/buses?${qs}`, { skipAuth: true });
   },
   getBus: (busId) => request(`/api/v1/public/buses/${busId}`, { skipAuth: true }),
+  getBusSensors: (busId) => request(`/api/v1/public/buses/${busId}/sensors`, { skipAuth: true }),
   getRoutes: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
     return request(`/api/v1/public/routes?${qs}`, { skipAuth: true });
   },
   getRoute: (routeId) => request(`/api/v1/public/routes/${routeId}`, { skipAuth: true }),
+  getTransitRoutes: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/api/v1/public/transit/routes?${qs}`, { skipAuth: true });
+  },
+  getTransitRoute: (routeId, params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/api/v1/public/transit/routes/${encodeURIComponent(routeId)}?${qs}`, { skipAuth: true });
+  },
+  getTransitRouteShape: (routeId, shapeId) => request(
+    `/api/v1/public/transit/routes/${encodeURIComponent(routeId)}/shapes/${encodeURIComponent(shapeId)}`,
+    { skipAuth: true }
+  ),
   getStops: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
     return request(`/api/v1/public/stops?${qs}`, { skipAuth: true });
@@ -64,6 +77,8 @@ export const publicApi = {
   getStop: (stopId) => request(`/api/v1/public/stops/${stopId}`, { skipAuth: true }),
   getOccupancy: () => request('/api/v1/public/occupancy', { skipAuth: true }),
   getBusOccupancy: (busId) => request(`/api/v1/public/occupancy/${busId}`, { skipAuth: true }),
+  getBusOccupancyHistory: (busId, limit = 100) =>
+    request(`/api/v1/public/occupancy/${busId}/history?limit=${limit}`, { skipAuth: true }),
 };
 
 // ─── Auth API ─────────────────────────────────────────────────
@@ -95,6 +110,7 @@ export const adminApi = {
   },
   getBus: (id) => request(`/api/v1/admin/buses/${id}`),
   createBus: (data) => request('/api/v1/admin/buses', { method: 'POST', body: JSON.stringify(data) }),
+  connectSensorToBus: (busId, data) => request(`/api/v1/admin/buses/${busId}/connect-sensor`, { method: 'POST', body: JSON.stringify(data) }),
   updateBus: (id, data) => request(`/api/v1/admin/buses/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteBus: (id) => request(`/api/v1/admin/buses/${id}`, { method: 'DELETE' }),
 

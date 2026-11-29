@@ -89,6 +89,13 @@ async def test_admin_create_bus(client: AsyncClient, admin_token: str):
     assert data["registration_number"] == "TEST-001"
     assert data["capacity"] == 50
 
+    duplicate = await client.post(
+        "/api/v1/admin/buses",
+        json={"registration_number": " test-001 ", "capacity": 45},
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert duplicate.status_code == 409
+
 
 @pytest.mark.asyncio
 async def test_admin_requires_auth(client: AsyncClient):
@@ -169,6 +176,14 @@ async def test_full_occupancy_flow(client: AsyncClient, admin_token: str):
     )
     assert bus_resp.status_code == 201
     bus_id = bus_resp.json()["id"]
+    connection = await client.post(f"/api/v1/admin/buses/{bus_id}/connect-sensor", json={
+        "gateway_identifier": "flow-gateway", "sensor_identifier": "flow-sensor",
+        "serial_port": "COM3", "baud_rate": 9600,
+    }, headers={"Authorization": f"Bearer {admin_token}"})
+    assert connection.status_code == 200
+    await client.post("/api/v1/device/heartbeat", json={
+        "gateway_identifier": "flow-gateway", "status": "connected",
+    }, headers={"X-API-Key": settings.DEVICE_API_KEY})
 
     # Send ENTRY event
     event_resp = await client.post(
@@ -176,10 +191,12 @@ async def test_full_occupancy_flow(client: AsyncClient, admin_token: str):
         json={
             "event_id": "flow-event-001",
             "bus_id": bus_id,
+            "gateway_id": "flow-gateway",
+            "sensor_id": "flow-sensor",
             "event_type": "ENTRY",
             "quantity": 5,
             "event_timestamp": "2024-06-01T12:00:00Z",
-            "is_simulated": True,
+            "is_simulated": False,
         },
         headers={"X-API-Key": settings.DEVICE_API_KEY},
     )
@@ -194,10 +211,12 @@ async def test_full_occupancy_flow(client: AsyncClient, admin_token: str):
         json={
             "event_id": "flow-event-002",
             "bus_id": bus_id,
+            "gateway_id": "flow-gateway",
+            "sensor_id": "flow-sensor",
             "event_type": "EXIT",
             "quantity": 2,
             "event_timestamp": "2024-06-01T12:01:00Z",
-            "is_simulated": True,
+            "is_simulated": False,
         },
         headers={"X-API-Key": settings.DEVICE_API_KEY},
     )
@@ -217,16 +236,122 @@ async def test_full_occupancy_flow(client: AsyncClient, admin_token: str):
         json={
             "event_id": "flow-event-001",
             "bus_id": bus_id,
+            "gateway_id": "flow-gateway",
+            "sensor_id": "flow-sensor",
             "event_type": "ENTRY",
             "quantity": 5,
             "event_timestamp": "2024-06-01T12:00:00Z",
-            "is_simulated": True,
+            "is_simulated": False,
         },
         headers={"X-API-Key": settings.DEVICE_API_KEY},
     )
     assert dup_resp.status_code == 201
     # Occupancy should not have changed
     assert dup_resp.json()["snapshot"]["current_occupancy"] == 3
+
+
+@pytest.mark.asyncio
+async def test_absolute_occupancy_is_bus_scoped_and_deduplicates_history(client, admin_token):
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    bus_ids = []
+    gateway_ids = []
+    for suffix in ("A", "B"):
+        response = await client.post("/api/v1/admin/buses", json={
+            "registration_number": f"SERIAL-{suffix}", "capacity": 40,
+        }, headers=headers)
+        bus_id = response.json()["id"]
+        bus_ids.append(bus_id)
+        gateway_id = f"gateway-{suffix}"
+        gateway_ids.append(gateway_id)
+        connected = await client.post(f"/api/v1/admin/buses/{bus_id}/connect-sensor", json={
+            "gateway_identifier": gateway_id,
+            "sensor_identifier": f"sensor-{suffix}",
+            "serial_port": f"COM{suffix == 'B' and 4 or 3}",
+            "baud_rate": 9600,
+        }, headers=headers)
+        assert connected.status_code == 200
+        assert connected.json()["gateway"]["connection_state"] == "assigned_offline"
+
+    device_headers = {"X-API-Key": settings.DEVICE_API_KEY}
+    for gateway_id, count in zip(gateway_ids, (12, 4)):
+        heartbeat = await client.post("/api/v1/device/heartbeat", json={
+            "gateway_identifier": gateway_id, "status": "connected",
+        }, headers=device_headers)
+        assert heartbeat.status_code == 200
+        response = await client.post("/api/v1/device/occupancy", json={
+            "gateway_identifier": gateway_id, "passenger_count": count,
+        }, headers=device_headers)
+        assert response.status_code == 200
+        assert response.json()["current_occupancy"] == count
+
+    await client.post("/api/v1/device/occupancy", json={
+        "gateway_identifier": gateway_ids[0], "passenger_count": 12,
+    }, headers=device_headers)
+    assert (await client.get(f"/api/v1/public/occupancy/{bus_ids[0]}")).json()["current_occupancy"] == 12
+    assert (await client.get(f"/api/v1/public/occupancy/{bus_ids[1]}")).json()["current_occupancy"] == 4
+    history = await client.get(f"/api/v1/public/occupancy/{bus_ids[0]}/history")
+    assert [row["passenger_count"] for row in history.json()] == [12]
+    assert history.json()[0]["bus_id"] == bus_ids[0]
+
+
+@pytest.mark.asyncio
+async def test_absolute_occupancy_rejects_unknown_bus_and_negative_count(client):
+    headers = {"X-API-Key": settings.DEVICE_API_KEY}
+    missing = await client.post("/api/v1/device/occupancy", json={
+        "gateway_identifier": "missing-gateway", "passenger_count": 2,
+    }, headers=headers)
+    negative = await client.post("/api/v1/device/occupancy", json={
+        "gateway_identifier": "missing-gateway", "passenger_count": -1,
+    }, headers=headers)
+    bus_id_override = await client.post("/api/v1/device/occupancy", json={
+        "gateway_identifier": "missing-gateway", "bus_id": "some-other-bus", "passenger_count": 2,
+    }, headers=headers)
+    assert missing.status_code == 404
+    assert negative.status_code == 422
+    assert bus_id_override.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_sensor_association_disconnect_and_reassignment_reject_old_data(client, admin_token):
+    auth = {"Authorization": f"Bearer {admin_token}"}
+    device = {"X-API-Key": settings.DEVICE_API_KEY}
+    buses = []
+    for reg in ("ASSOC-1", "ASSOC-2"):
+        response = await client.post("/api/v1/admin/buses", json={"registration_number": reg, "capacity": 30}, headers=auth)
+        buses.append(response.json()["id"])
+
+    path = f"/api/v1/admin/buses/{buses[0]}/connect-sensor"
+    result = await client.post(path, json={
+        "gateway_identifier": "reassignable-device", "sensor_identifier": "reassignable-sensor",
+        "serial_port": "COM9", "baud_rate": 115200,
+    }, headers=auth)
+    assert result.status_code == 200
+    gateway_id = result.json()["gateway"]["id"]
+    config = await client.get("/api/v1/device/config/reassignable-device", headers=device)
+    assert config.status_code == 200
+    assert config.json()["bus_id"] == buses[0]
+
+    await client.post("/api/v1/device/heartbeat", json={"gateway_identifier": "reassignable-device", "status": "connected"}, headers=device)
+    reassigned = await client.put(f"/api/v1/admin/gateways/{gateway_id}", json={"bus_id": buses[1]}, headers=auth)
+    assert reassigned.status_code == 200
+    assert reassigned.json()["connection_state"] == "assigned_offline"
+    stale_count = await client.post("/api/v1/device/occupancy", json={
+        "gateway_identifier": "reassignable-device", "passenger_count": 7,
+    }, headers=device)
+    assert stale_count.status_code == 409
+
+    await client.post("/api/v1/device/heartbeat", json={"gateway_identifier": "reassignable-device", "status": "connected"}, headers=device)
+    accepted = await client.post("/api/v1/device/occupancy", json={
+        "gateway_identifier": "reassignable-device", "passenger_count": 7,
+    }, headers=device)
+    assert accepted.status_code == 200
+    assert (await client.get(f"/api/v1/public/occupancy/{buses[0]}")).json()["current_occupancy"] == 0
+    assert (await client.get(f"/api/v1/public/occupancy/{buses[1]}")).json()["current_occupancy"] == 7
+
+    disconnected = await client.put(f"/api/v1/admin/gateways/{gateway_id}", json={"bus_id": None}, headers=auth)
+    assert disconnected.status_code == 200
+    assert disconnected.json()["connection_state"] == "not_assigned"
+    assert (await client.get("/api/v1/device/config/reassignable-device", headers=device)).status_code == 404
 
 
 @pytest.mark.asyncio

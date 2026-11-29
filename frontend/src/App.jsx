@@ -9,6 +9,7 @@ import BusDetailPage from './pages/public/BusDetailPage.jsx';
 import RoutesPage from './pages/public/RoutesPage.jsx';
 import RouteDetailPage from './pages/public/RouteDetailPage.jsx';
 import AboutPage from './pages/public/AboutPage.jsx';
+import FeatureUnavailablePage from './pages/public/FeatureUnavailablePage.jsx';
 import LoginPage from './pages/admin/LoginPage.jsx';
 import SignupPage from './pages/admin/SignupPage.jsx';
 import DashboardPage from './pages/admin/DashboardPage.jsx';
@@ -33,6 +34,8 @@ function App() {
           <Route path="/buses/:busId" element={<BusDetailPage />} />
           <Route path="/routes" element={<RoutesPage />} />
           <Route path="/routes/:routeId" element={<RouteDetailPage />} />
+          <Route path="/live-map" element={<FeatureUnavailablePage title="Live Bus Map" requirement="An authorized real-time vehicle location feed and bus identifier mapping are required before live positions can be shown." />} />
+          <Route path="/predictions" element={<FeatureUnavailablePage title="Crowd Predictions" requirement="Validated historical occupancy records and verified bus capacities are required before predictions can be assessed." />} />
           <Route path="/about" element={<AboutPage />} />
         </Route>
 

@@ -6,7 +6,7 @@ This is a local academic prototype. It is not hardened for deployment on a publi
 
 - Passwords are hashed with bcrypt; the backend uses the installed `bcrypt` API directly to avoid Passlib incompatibility with bcrypt 5.
 - Login issues a signed bearer JWT. Every protected request reloads the administrator from the database and checks that the account remains enabled. The role is taken from the database, not from the token's role claim.
-- Create initial/demo accounts only in a local database. The seeded `admin@smartbus.demo` account uses the documented demo password and must never be used on a shared or deployed system.
+- Create administrator accounts through initial setup or an authenticated administrative workflow. Current setup does not create a demo administrator.
 - The login page offers first-admin signup only when the database has no admin account, and the API disables that route outside development/test. Do not expose a development server publicly while initial signup is available. For deployed environments, provision the first account through trusted server-side access.
 - `XSS` in the frontend can access the token stored in local storage. A production deployment should use a reviewed session design, CSP, TLS, and stronger operational controls.
 

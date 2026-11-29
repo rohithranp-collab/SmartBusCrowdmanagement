@@ -25,8 +25,8 @@ function HomePage() {
           Smart Bus Crowd Management
         </h1>
         <p style={{ fontSize: 'var(--text-lg)', opacity: 0.9, maxWidth: '700px', margin: '0 auto var(--space-lg)' }}>
-          View estimated bus occupancy from sensor-based passenger counting.
-          Plan your journey with real-time crowd information.
+          View bus occupancy when verified sensor data is available.
+          Counts are estimates and may be unavailable when a sensor is disconnected.
         </p>
         <Link to="/buses" className="btn" style={{
           background: 'white', color: 'var(--color-primary)', fontWeight: 700,
@@ -38,16 +38,15 @@ function HomePage() {
 
       {/* Info Notice */}
       <div className="alert alert-info" style={{ marginBottom: 'var(--space-lg)' }}>
-        <strong>About this data:</strong> Occupancy figures are estimates based on sensor-reported
-        entry and exit events. Actual passenger counts may vary due to sensor limitations, calibration,
-        and operational conditions. This is a prototype system — not official transit information.
+        <strong>About this data:</strong> Occupancy is shown only when recorded for a registered bus.
+        Data freshness and sensor connection state are displayed separately; no sample counts are used as fallback.
       </div>
 
       {/* Features */}
       <div className="grid-3" style={{ marginBottom: 'var(--space-xl)' }}>
         {[
           { icon: Activity, title: 'Live Occupancy', desc: 'See estimated crowd levels updated from sensor events.' },
-          { icon: Map, title: 'Route Information', desc: 'Browse bus routes and stops in the demo network.' },
+          { icon: Map, title: 'Route Information', desc: 'Browse routes and stops registered by an administrator.' },
           { icon: Shield, title: 'Privacy Focused', desc: 'No cameras or personal devices tracked. Only anonymous counts.' },
         ].map(({ icon: Icon, title, desc }) => (
           <div key={title} className="card" style={{ textAlign: 'center', padding: 'var(--space-xl)' }}>

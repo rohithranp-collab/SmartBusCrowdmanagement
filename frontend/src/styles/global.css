@@ -321,7 +321,6 @@ img {
 .badge-delayed { background: var(--color-warning-bg); color: var(--fresh-delayed); }
 .badge-stale { background: var(--color-danger-bg); color: var(--fresh-stale); }
 .badge-unavailable { background: #f7fafc; color: var(--fresh-unavailable); }
-.badge-simulated { background: #faf5ff; color: #6b46c1; }
 
 .badge-online { background: var(--color-success-bg); color: var(--color-success); }
 .badge-offline { background: #f7fafc; color: var(--color-text-muted); }

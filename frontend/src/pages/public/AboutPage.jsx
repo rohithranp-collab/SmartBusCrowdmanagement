@@ -42,7 +42,7 @@ function AboutPage() {
             <li>Sensor accuracy depends on hardware quality, placement, and calibration.</li>
             <li>Errors can accumulate over time (sensor drift), requiring periodic reconciliation.</li>
             <li>Multiple passengers passing simultaneously may not all be detected.</li>
-            <li>This prototype uses demo data — no actual bus hardware is connected.</li>
+            <li>Counts and connection states are shown only after they are received from a configured hardware bridge.</li>
             <li>This is NOT an official government or transit authority system.</li>
           </ul>
         </div>

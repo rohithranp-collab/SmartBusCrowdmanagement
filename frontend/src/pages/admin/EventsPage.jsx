@@ -61,7 +61,6 @@ function EventsPage() {
                   <th>Device Time</th>
                   <th>Server Time</th>
                   <th>Status</th>
-                  <th>Simulated</th>
                 </tr>
               </thead>
               <tbody>
@@ -82,7 +81,6 @@ function EventsPage() {
                         {evt.processing_status}
                       </span>
                     </td>
-                    <td>{evt.is_simulated ? <span className="badge badge-simulated">SIM</span> : '—'}</td>
                   </tr>
                 ))}
               </tbody>

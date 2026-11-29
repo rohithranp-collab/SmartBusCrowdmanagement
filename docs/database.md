@@ -5,6 +5,7 @@
 ```mermaid
 erDiagram
     Bus ||--o{ OccupancyEvent : "receives"
+    Bus ||--o{ OccupancyReading : "has count history"
     Bus ||--o| OccupancySnapshot : "has"
     Bus ||--o{ BusRouteAssignment : "assigned_to"
     Bus ||--o{ Gateway : "has"
@@ -13,6 +14,7 @@ erDiagram
     Route ||--o{ BusRouteAssignment : "assigned_from"
     Stop ||--o{ RouteStop : "part_of"
     Gateway ||--o{ Sensor : "contains"
+    Gateway ||--o{ OccupancyReading : "reports"
     
     Bus {
         string id PK
@@ -59,6 +61,8 @@ erDiagram
         string id PK
         string gateway_identifier UK
         string bus_id FK
+        string serial_port
+        int baud_rate
         string status
         datetime last_seen_at
     }
@@ -93,6 +97,15 @@ erDiagram
         string crowd_level
         string data_quality
         bool is_simulated
+    }
+
+    OccupancyReading {
+        string id PK
+        string bus_id FK
+        string gateway_id FK
+        int passenger_count
+        datetime recorded_at
+        string source
     }
     
     AdminUser {
@@ -132,20 +145,25 @@ erDiagram
 - `OccupancySnapshot.current_occupancy` >= 0
 - `RouteStop` has unique constraint on (route_id, stop_order) and (route_id, stop_id)
 
-## Seed Data
+## Real data and retired seed records
 
-Demo data is prefixed with `[DEMO]` or `DEMO-` to clearly distinguish from real data.
-Run `python seed.py` to populate the database with:
-- 5 demo buses
-- 3 demo routes
-- 7 demo stops
-- Route-stop assignments
-- 3 gateways with 4 sensors
-- 1 admin user (admin@smartbus.demo)
+Application startup creates missing tables only; it does not insert users, buses, routes, stops, sensor configurations, or passenger counts. The legacy `python seed.py` entry point is disabled. Create the first administrator with `python create_admin.py`, then register actual buses and sensor associations in the authenticated admin screens.
+
+`python cleanup_seed_data.py` is read-only by default and reports counts for exact stable IDs inserted by the old seed script. Use `--apply` only after reviewing the preview. It does not select records by approximate names and does not remove unrecognized records. The local SQLite database now contains the imported GTFS feed only; buses, admins, sensor assignments, and occupancy records remain empty. The configured external database was not inspected or modified.
+
+Gateway rows store `bus_id`, serial port, baud rate, last confirmed heartbeat, connection state, and the most recent reported error. `occupancy_readings` stores each changed absolute count with both the resolved `bus_id` and `gateway_id`; unassigning a gateway preserves those historical rows.
+
+### Imported GTFS tables
+
+GTFS records live in a separate set of tables (`transit_feed_imports`, `transit_feed_routes`, `transit_feed_stops`, `transit_feed_trips`, `transit_feed_calendars`, `transit_feed_calendar_dates`, `transit_feed_stop_times`, `transit_feed_shape_points`, and `transit_feed_attributions`). Their keys include a feed ID so multiple versions can be retained. This schema preserves repeated public route numbers, direction variants, trip-specific stop sequences, schedule fields, geometry, and source/license metadata without changing manually managed `routes`, `stops`, or bus assignments.
+
+`python import_gtfs.py <feed.zip> ...` validates the archive, then imports the supported GTFS tables in a single transaction. The SHA-256 makes an exact feed re-import idempotently reject instead of duplicating records. Previous feed versions are retained; `--activate` changes only the selected feed. Fare tables and translations are not currently imported. Applying the GTFS migration is additive and does not rewrite existing route or sensor assignments.
 
 ## Schema creation and Supabase
 
 For local SQLite, the application currently creates missing tables from SQLAlchemy metadata at startup. This is convenient for an isolated prototype database and is not a schema upgrade mechanism.
+
+Run `python migrate_local_db.py` from `backend/` to apply additive local SQLite changes for serial configuration. For PostgreSQL/Supabase, apply the forward migration files in `supabase/migrations/` in timestamp order.
 
 For a new, empty Supabase PostgreSQL project, apply [`supabase/migrations/20261121000000_initial_schema.sql`](../supabase/migrations/20261121000000_initial_schema.sql) using the Supabase SQL editor or `psql`, then configure the backend `DATABASE_URL`. This is a baseline schema file; it is not yet managed by Alembic and should only be applied once to an empty database. Future changes need reviewed forward migrations.
 

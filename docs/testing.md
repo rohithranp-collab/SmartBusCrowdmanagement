@@ -5,10 +5,11 @@
 From `backend/`, run:
 
 ```powershell
+$env:DATABASE_URL = 'sqlite+aiosqlite:///:memory:'
 .\venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider
 ```
 
-The suite covers crowd band boundaries, freshness, public/admin APIs, admin login/authorization, device-key enforcement, event validation, idempotent delivery, negative EXIT rejection, and an ENTRY/EXIT-to-public-occupancy flow. It uses the configured local database engine; the verified run in this environment passed **36 tests**.
+The suite covers crowd band boundaries, freshness, public/admin APIs, admin login/authorization, device-key enforcement, event validation, idempotent delivery, negative EXIT rejection, bus creation, gateway association, heartbeat status, reassignment, disconnection, gateway-scoped occupancy history, and serial parser/backend failure behavior. The verified run used isolated in-memory SQLite and passed **51 tests**.
 
 ## Frontend
 
@@ -22,8 +23,10 @@ The verified production build succeeded. Vite reports that the main JavaScript c
 
 ## Not verified
 
-- Supabase connectivity and applying the baseline migration were not tested because no external database credentials were configured for this work.
-- No physical sensor or gateway is connected.
+- A remote PostgreSQL GTFS import attempt stopped with a disk-space error during shape insertion. A subsequent read-only catalog query through the current backend connection did not find GTFS tables, so remote migration/import state and target remain unverified. Do not retry until the target and available storage are confirmed.
+- The GTFS frontend production build could not be completed in this environment: Vite/esbuild was denied access to the project ancestor while loading `vite.config.js`. Backend Python files passed `py_compile`, and the new metadata tables were created in an in-memory SQLite schema check.
+- No physical sensor, USB serial port, or local receiver was tested with real hardware. Serial and HTTP behavior in automated tests is mocked.
+- The local SQLite database contains the imported, attributed GTFS feed. Bus, sensor, occupancy, and administrator tables remain empty. The exact-ID legacy cleanup tool was not run.
 - There is no WebSocket/realtime path; the public bus detail view polls REST occupancy.
 - Concurrency safety relies on PostgreSQL row locking and has not been load-tested against PostgreSQL. SQLite ignores `FOR UPDATE`.
 - No end-to-end browser automation or mobile-device check was run.
